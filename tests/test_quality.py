@@ -672,7 +672,8 @@ def test_the_second_opinion_overrules_a_disputed_fail_in_writing_and_upholds_ano
     assert shots["s03"]["status"] == "fail" and held["second"]["status"] == "fail" and "overruled" not in held
     assert sorted(item[:2] for item in log) == [("s02", "posture"), ("s03", "motion")]
     prompt, images = [(item[2], item[3]) for item in log if item[0] == "s02"][0]
-    assert [image.name for image in images] == ["s02_f%d_cle1280.jpg" % frame for frame in record["second"]["shown"]]
+    assert [image.name for image in images] == ["s02_f%d_cle1280_%s.jpg" % (frame, record["render"]["s02"]) for frame in record["second"]["shown"]]
+    assert record["second"]["source"] == "video.mp4@%d" % int((job / "video.mp4").stat().st_mtime)
     assert "s02 F32, s02 F35" in prompt and "MOM: Don't open it." in prompt and "NARRATOR: My mom texted" in prompt
     assert 'About the set "hall": a corridor with one white door' in prompt
     assert "Its reason, word for word: just stands" in prompt and "idle (mom, F45)" in prompt and "It was asked 3 times" in prompt
@@ -699,6 +700,106 @@ def test_the_second_opinion_overrules_a_disputed_fail_in_writing_and_upholds_ano
     doc = quality.run_quality(job, shots=["s02"], judges=["posture"], overrides=SECOND)
     assert [item[:2] for item in log] == [("s02", "posture")] and by_id(doc)["s02"]["failed"] == ["posture"]
     assert doc["overrules"]["void"] == [{"shot": "s02", "judge": "posture", "why": "the judge has given a new verdict since it was read"}]
+
+
+def test_the_second_opinion_reads_frames_cut_from_the_render_it_is_asked_about(job, monkeypatch):
+    def frames(video, again=()):
+        return [{"luma": 60.0 + (40.0 if index // 30 in again else 0.0), "lit": 0.4, "change": 1.0, "cells": bytes([60])} for index in range(120)]
+
+    def cutter(render, broken=False):
+        def build(tiles, out, height, columns):
+            if broken and "_f" in out.name:
+                raise quality.QualityError("no frame")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text("%s of render %d" % (tiles[0]["label"], render))
+        return build
+
+    def asking(first, replies, read):
+        second = second_ask(first, replies, [])
+
+        def ask(provider, model, system, prompt, images, **kwargs):
+            if model == "second-model":
+                read.append([image.read_text() for image in images])
+            return second(provider, model, system, prompt, images, **kwargs)
+        return ask
+
+    stands = {"defects": [{"key": "idle"}], "score": 3, "reason": "just stands"}
+    uphold = {"rules": {}, "verdict": "uphold", "frames": [45], "reason": "arms hang"}
+    read = []
+    monkeypatch.setattr(quality, "measure", frames)
+    monkeypatch.setattr(quality, "build_sheet", cutter(1))
+    monkeypatch.setattr(vision, "ask", asking(fake_ask({("s02", "posture"): stands}), {("s02", "posture"): uphold}, read))
+    quality.run_quality(job, judges=["posture", "continuity"], overrides=SECOND)
+    assert len(read) == 1 and all(text.endswith("of render 1") for text in read[0])
+    del read[:]
+    monkeypatch.setattr(quality, "measure", lambda video: frames(video, again=(1,)))
+    monkeypatch.setattr(quality, "build_sheet", cutter(2))
+    first = fake_ask({("s02", "posture"): dict(stands, reason="still stands"), ("s03", "continuity"): {"defects": [], "score": 2, "reason": "she jumps"}})
+    monkeypatch.setattr(vision, "ask", asking(first, {("s02", "posture"): uphold, ("s03", "continuity"): dict(uphold, frames=[65])}, read))
+    doc = quality.run_quality(job, judges=["posture", "continuity"], overrides=SECOND, changed=True)
+    assert len(read) == 2 and all(text.endswith("of render 2") for texts in read for text in texts)
+    assert "PREV s02 F45 of render 2" in [text for texts in read for text in texts]
+    assert by_id(doc)["s03"]["judges"]["continuity"]["second"]["status"] == "fail"
+    monkeypatch.setattr(quality, "build_sheet", cutter(2, broken=True))
+    monkeypatch.setattr(vision, "ask", asking(fake_ask({("s02", "posture"): dict(stands, reason="stands again")}), {("s02", "posture"): uphold}, read))
+    doc = quality.run_quality(job, shots=["s02"], judges=["posture"], overrides=quality.merge(SECOND, {"confirm": {"votes": 1}}))
+    second = by_id(doc)["s02"]["judges"]["posture"].get("second") or {}
+    assert len(read) == 2 and second.get("reason") == "not asked: could not cut the frames"
+
+
+def test_stale_second_opinions_are_listed_and_set_aside_with_a_backup(job, monkeypatch, capsys):
+    import os
+
+    stands = {"defects": [{"key": "idle"}], "score": 3, "reason": "just stands"}
+    first = fake_ask({("s02", "posture"): stands, ("s03", "motion"): {"defects": [{"key": "statue"}], "score": 2, "reason": "frozen"}, ("s04", "posture"): stands})
+    overrule = {"rules": {"handle_without_grip": False}, "verdict": "overrule", "frames": [45], "reason": "the hand is on the lever"}
+    replies = {("s02", "posture"): overrule, ("s03", "motion"): {"rules": {}, "verdict": "uphold", "frames": [65], "reason": "nothing moves"},
+               ("s04", "posture"): dict(overrule, frames=[105])}
+    log = []
+    monkeypatch.setattr(vision, "ask", second_ask(first, replies, log))
+    quality.run_quality(job, judges=["posture", "motion"], overrides=SECOND)
+    path, sheets = job / "quality" / "overrules.json", job / "quality" / "sheets"
+    judged = int((job / "video.mp4").stat().st_mtime)
+    doc = json.loads((job / "quality.json").read_text())
+    mine = {"shot": "s01", "judge": "posture", "render": "x", "answers": "y", "frames": [5], "reason": "read by hand"}
+    listed = json.loads(path.read_text())
+    path.write_text(json.dumps(dict(listed, overrules=[mine] + listed["overrules"])))
+    old = {}
+    for shot, key, cut, rendered in (("s02", "posture", -100, -50), ("s03", "motion", -100, -50), ("s04", "posture", 10, 20)):
+        second = by_id(doc)[shot]["judges"][key]["second"]
+        del second["source"]
+        old[shot] = [sheets / ("%s_f%d_cle1280.jpg" % (shot, frame)) for frame in second["shown"]]
+        clip = job / "render" / (shot + ".h264")
+        clip.parent.mkdir(exist_ok=True)
+        for file, moment in [(clip, judged + rendered)] + [(image, judged + cut) for image in old[shot]]:
+            file.write_bytes(b"x")
+            os.utime(str(file), (moment, moment))
+    (job / "quality.json").write_text(json.dumps(doc))
+    found = {(item["shot"], item["judge"]): item for item in quality.second_audit(job, doc)}
+    assert [pair for pair, item in sorted(found.items()) if item["stale"]] == [("s02", "posture"), ("s03", "motion")]
+    assert [file["file"] for file in found[("s02", "posture")]["stale"]] == [image.name for image in old["s02"]]
+    assert found[("s04", "posture")] == {"shot": "s04", "judge": "posture", "status": "pass", "stale": [], "undated": False, "rowless": False}
+    assert quality.main(["second-opinion", "--job", str(job)]) == 0
+    assert "2 were read from frames of an earlier render" in capsys.readouterr().out and len(json.loads(path.read_text())["overrules"]) == 3
+    done = quality.invalidate_stale_seconds(job, rows_only=True)
+    assert done["asked_again"] == ["s02/posture"] and done["rows_removed"] == ["s02/posture"] and done["frames_moved"] == len(old["s02"])
+    kept = job / done["kept_in"]
+    assert json.loads((kept / "overrules.json").read_text())["overrules"] == [mine] + listed["overrules"]
+    assert sorted(file.name for file in kept.iterdir()) == sorted(["QUALITY.md", "overrules.json", "quality.json"] + [image.name for image in old["s02"]])
+    assert json.loads(path.read_text())["overrules"] == [mine] + [row for row in listed["overrules"] if row["shot"] == "s04"]
+    doc = json.loads((job / "quality.json").read_text())
+    shots = by_id(doc)
+    assert "second" not in shots["s02"]["judges"]["posture"] and shots["s02"]["status"] == "fail" and shots["s04"]["status"] == "pass"
+    assert shots["s03"]["judges"]["motion"]["second"]["status"] == "fail" and all(image.is_file() for image in old["s03"] + old["s04"])
+    del log[:]
+    again = quality.run_quality(job, overrides=SECOND, second_only=True)
+    assert [item[:2] for item in log] == [("s02", "posture")] and by_id(again)["s02"]["status"] == "pass"
+    assert all(image.name.endswith("_%s.jpg" % by_id(again)["s02"]["judges"]["posture"]["render"]["s02"]) for image in log[0][3])
+    done = quality.invalidate_stale_seconds(job, also=["s04/posture"])
+    assert done["asked_again"] == ["s03/motion", "s04/posture"] and done["rows_removed"] == ["s04/posture"] and done["frames_moved"] == len(old["s03"])
+    assert [row["shot"] for row in json.loads(path.read_text())["overrules"]] == ["s01", "s02"]
+    with pytest.raises(quality.QualityError, match="no second opinion on the report for s01/story"):
+        quality.invalidate_stale_seconds(job, also=["s01/story"])
 
 
 def test_the_second_opinion_is_not_asked_about_geometry_holds_or_clear_fails(job, monkeypatch):

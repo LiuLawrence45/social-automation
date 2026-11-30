@@ -5,6 +5,7 @@ Usage:
       [--provider P] [--model M] [--ceiling USD] [--workers N] [--set judge.key=value] [--out FILE]
       [--posture FILE] [--human FILE] [--baseline FILE] [--compare FILE] [--report-only] [--changed] [--confirm]
       [--second-provider P] [--second-model M] [--second-only]
+  python -m pipeline.quality second-opinion --job <folder> [--invalidate-stale [--rows-only] [--also shot/judge,...]]
 
 One judge per concern (posture, expression, clipping, framing, lighting, story, continuity, motion) scores every shot on
 labelled sheets of frames cut from the rendered video, and one more judges the video as a whole. Rubrics,
@@ -749,6 +750,13 @@ def second_tiles(spec: Dict[str, Any], frames: int, index: int, shots: Sequence[
     return sorted(tiles.values(), key=lambda tile: (("PREV", "", "EARLIER").index(tile["role"]), tile["frame"]))
 
 
+def second_frame(job: Path, tile: Dict[str, Any], spec: Dict[str, Any], height: int, mark: str = "") -> Path:
+    """The file one frame for the second opinion is cut into, named after the render mark of the shot it shows and its
+    role beside the shot asked about; with no mark, the name used before the frames were cut for every ask."""
+    keyed = "_%s%s" % (mark, "_" + tile["role"].lower() if tile["role"] else "") if mark else ""
+    return job / "quality" / "sheets" / ("%s_f%d_%s%d%s.jpg" % (tile["shot"], tile["frame"], str(spec.get("video", "clean"))[:3], height, keyed))
+
+
 def second_rules(settings: Dict[str, Any]) -> Dict[str, str]:
     """The rules every second opinion answers whatever the judge's concern, by name, in the rubric's own words."""
     rules: Dict[str, str] = {}
@@ -835,6 +843,9 @@ def second_opinions(job: Path, settings: Dict[str, Any], story: Dict[str, Any], 
     marked as written by the second opinion and tied to the render it was read from; a fail, or no answer, leaves the
     judge's fail standing. A fail a reader has already held or overruled for this render is not asked. The calls go
     through the run's budget, so they are on the ledger and under the job's ceiling.
+
+    The frames are cut from the video for every ask, into files named after the render mark of the shot they show, and
+    the answer names the video under source: a frame file left by an earlier render is never read.
     """
     opinion = settings["second_opinion"]
     who = "%s (%s %s)" % (SECOND_MARK, opinion["provider"], opinion["model"])
@@ -854,10 +865,13 @@ def second_opinions(job: Path, settings: Dict[str, Any], story: Dict[str, Any], 
 
     def images_of(item: Tuple[int, str]) -> List[Tuple[Dict[str, Any], Path]]:
         spec = settings["judges"][item[1]]
-        return [(tile, job / "quality" / "sheets" / ("%s_f%d_%s%d.jpg" % (tile["shot"], tile["frame"], str(spec.get("video", "clean"))[:3], height)))
+        marks = entries[shots[item[0]]["id"]]["judges"][item[1]].get("render") or {}
+        return [(tile, second_frame(job, tile, spec, height, marks.get(tile["shot"]) or "unmarked"))
                 for tile in second_tiles(spec, int(opinion.get("frames", 6)), item[0], shots, meta, videos)]
 
     def cut(pair: Tuple[Dict[str, Any], Path]) -> None:
+        if pair[1].is_file():
+            pair[1].unlink()
         try:
             build_sheet([pair[0]], pair[1], height, 1)
         except (QualityError, EditError):
@@ -876,7 +890,9 @@ def second_opinions(job: Path, settings: Dict[str, Any], story: Dict[str, Any], 
                         "%s_%s_second" % (shots[index]["id"], key), ("verdict",))
         except (vision.BudgetExceeded, vision.Pending, vision.VisionError, QualityError, EditError) as exc:
             return {"status": "error", "by": who, "answers": record["reason"], "reason": "not asked: %s" % str(exc)[:200]}
-        return dict(second_verdict(reply, shown, rules), by=who, answers=record["reason"], shown=shown)
+        video = Path(pairs[0][0]["video"])
+        return dict(second_verdict(reply, shown, rules), by=who, answers=record["reason"], shown=shown,
+                    source="%s@%d" % (video.name, int(video.stat().st_mtime)))
 
     before = budget.summary()
     asked: List[Tuple[int, str]] = []
@@ -890,7 +906,7 @@ def second_opinions(job: Path, settings: Dict[str, Any], story: Dict[str, Any], 
             break
         asked += pending
         with ThreadPoolExecutor(max_workers=max(1, int(settings.get("workers", 8)))) as pool:
-            fresh = {image: (tile, image) for item in pending for tile, image in images_of(item) if not image.is_file()}
+            fresh = {image: (tile, image) for item in pending for tile, image in images_of(item)}
             list(pool.map(cut, fresh.values()))
             answers = list(pool.map(one, pending))
         for (index, key), answer in zip(pending, answers):
@@ -911,6 +927,137 @@ def second_opinions(job: Path, settings: Dict[str, Any], story: Dict[str, Any], 
     usage = {name: after[name] - before[name] for name in ("calls", "input_tokens", "output_tokens")}
     return dict(usage, cost_usd=round(after["cost_usd"] - before["cost_usd"], 6), provider=opinion["provider"], model=opinion["model"],
                 asked=len(asked), overruled=names["pass"], upheld=names["fail"], unanswered=names["error"])
+
+
+def second_audit(job: Path, doc: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every standing second opinion that was read from frame files as they lay, with the files an earlier render left.
+
+    Before the frames were cut for every ask, a frame file an earlier ask had left in quality/sheets was read as it
+    was, whatever had been rendered since; an answer without source dates from then. One of its files is stale when it
+    was cut before the video the judge's verdict was given on and before the shot it shows was last rendered
+    (<job>/render/<shot>.h264; a missing clip counts as rendered since). Each entry is {"shot", "judge", "status",
+    "stale", "undated", "rowless"}: stale lists {"file", "cut", "rendered"}; undated is true when a file is gone or the
+    shot's frames have moved, so the answer cannot be checked; rowless is true when the answer overruled the fail and
+    its row is no longer in overrules.json, so the fail stands and is never asked again.
+    """
+    rows = (read_json(job / "quality" / "overrules.json", required=False) or {}).get("overrules") or []
+    settings = load_settings(read_json(job / "story.json", required=False) or {})
+    meta, shots = load_shots(job)
+    videos = {"clean": job / "video.mp4", "captioned": job / "final.mp4"}
+    opinion = settings["second_opinion"]
+    entries = {entry["id"]: entry for entry in doc.get("shots") or []}
+    found: List[Dict[str, Any]] = []
+    for index, shot in enumerate(shots):
+        for key in SHOT_JUDGES:
+            record = ((entries.get(shot["id"]) or {}).get("judges") or {}).get(key)
+            second = second_of(record)
+            if not second or second.get("source"):
+                continue
+            spec = settings["judges"][key]
+            tiles = second_tiles(spec, int(opinion.get("frames", 6)), index, shots, meta, videos)
+            stamp = str(record.get("source") or "").rpartition("@")[2]
+            judged = int(stamp) if stamp.isdigit() else float("inf")
+            stale = []
+            missing = [tile["frame"] for tile in tiles if not tile["role"]] != second.get("shown")
+            for tile in tiles:
+                image = second_frame(job, tile, spec, int(opinion.get("tile_height", 1280)))
+                clip = job / "render" / (tile["shot"] + ".h264")
+                rendered = clip.stat().st_mtime if clip.is_file() else float("inf")
+                if not image.is_file():
+                    missing = True
+                elif image.stat().st_mtime < min(judged, rendered):
+                    stale.append({"file": image.name, "cut": int(image.stat().st_mtime), "rendered": int(rendered) if clip.is_file() else None})
+            row = [item for item in rows if (item.get("shot"), item.get("judge"), item.get("render"), item.get("answers"))
+                   == (shot["id"], key, (record.get("render") or {}).get(shot["id"]), record.get("reason"))]
+            found.append({"shot": shot["id"], "judge": key, "status": second["status"], "stale": stale, "undated": missing and not stale,
+                          "rowless": second["status"] == "pass" and not row})
+    return found
+
+
+def invalidate_stale_seconds(job: Path, out: Optional[Path] = None, rows_only: bool = False, also: Sequence[str] = ()) -> Dict[str, Any]:
+    """Set aside the second opinions that second_audit finds stale, so the next run asks again on the current render.
+
+    The answer comes off the judge's record, its row comes out of <job>/quality/overrules.json when it overruled the
+    fail, and its stale frame files move to <job>/quality/stale/<time>/ beside a copy of overrules.json, the report
+    and QUALITY.md as they were. Nothing else in overrules.json is touched: not a reader's row, not a second opinion
+    read from current frames. With rows_only, a stale answer that upheld the fail is left as it is. also names more
+    answers to set aside, each as shot/judge: one that cannot be checked, or one whose row was taken out by hand.
+    """
+    job = Path(job)
+    out = Path(out) if out else job / "quality.json"
+    doc = read_json(out)
+    stale = [item for item in second_audit(job, doc) if item["stale"] and (item["status"] == "pass" or not rows_only)]
+    pairs = {(item["shot"], item["judge"]) for item in stale} | {tuple(name.split("/", 1)) for name in also}
+    answers = {(entry["id"], key) for entry in doc.get("shots") or [] for key, record in entry["judges"].items() if record.get("second")}
+    if pairs - answers:
+        raise QualityError("no second opinion on the report for %s" % ", ".join("/".join(pair) for pair in sorted(pairs - answers)))
+    result: Dict[str, Any] = {"asked_again": ["%s/%s" % pair for pair in sorted(pairs)], "rows_removed": [], "frames_moved": 0, "kept_in": ""}
+    if not pairs:
+        return result
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    keep = next(folder for folder in (job / "quality" / "stale" / (stamp + "-%d" % n if n else stamp) for n in range(1000)) if not folder.exists())
+    keep.mkdir(parents=True)
+    path = job / "quality" / "overrules.json"
+    for file in (path, out, out.parent / ("QUALITY.md" if out.name == "quality.json" else out.stem + ".md")):
+        if file.is_file():
+            shutil.copy2(str(file), str(keep / file.name))
+    answered = {}
+    for entry in doc["shots"]:
+        for key, record in entry["judges"].items():
+            if (entry["id"], key) in pairs:
+                answered[(entry["id"], key)] = ((record.get("render") or {}).get(entry["id"]), record.get("reason"))
+                del record["second"]
+    listed = read_json(path, required=False) or {}
+    gone = [row for row in listed.get("overrules") or [] if str(row.get("by") or "").startswith(SECOND_MARK)
+            and answered.get((row.get("shot"), row.get("judge"))) == (row.get("render"), row.get("answers"))]
+    if gone:
+        write_json(path, dict(listed, overrules=[row for row in listed["overrules"] if row not in gone]))
+    names = sorted({file["file"] for item in stale for file in item["stale"]})
+    for name in names:
+        shutil.move(str(job / "quality" / "sheets" / name), str(keep / name))
+    finish(job, doc, out, None, None, None)
+    result.update(rows_removed=["%s/%s" % (row["shot"], row["judge"]) for row in gone], frames_moved=len(names), kept_in=_rel(job, keep))
+    return result
+
+
+def second_main(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(prog="python -m pipeline.quality second-opinion",
+                                     description="List the second opinions read from frames of an earlier render; with --invalidate-stale, set them aside.")
+    parser.add_argument("--job", required=True, type=Path, help="job folder")
+    parser.add_argument("--out", type=Path, help="report file (default <job>/quality.json)")
+    parser.add_argument("--invalidate-stale", action="store_true",
+                        help="take the stale answers off the report and their rows out of quality/overrules.json, and move their frame files "
+                             "to quality/stale/<time>/ with a copy of both files, so the next run asks again")
+    parser.add_argument("--rows-only", action="store_true", help="with --invalidate-stale: leave the stale answers that upheld a fail")
+    parser.add_argument("--also", default="", metavar="SHOT/JUDGE,...",
+                        help="with --invalidate-stale: set these answers aside as well, e.g. one that cannot be checked")
+    args = parser.parse_args(argv)
+    try:
+        found = second_audit(args.job, read_json(args.out or args.job / "quality.json"))
+        clock = lambda moment: time.strftime("%m-%d %H:%M", time.localtime(moment)) if moment else "no clip"
+        stale = [item for item in found if item["stale"]]
+        print("%s: %d second opinions given before the frames were cut for every ask still stand; %d were read from frames of an earlier render"
+              % (args.job.name, len(found), len(stale)))
+        for item in stale:
+            cuts = sorted({(file["cut"], file["rendered"]) for file in item["stale"]})
+            print("  %-16s %-9s %d frames cut %s, shot rendered %s: %s" % (
+                "%s/%s" % (item["shot"], item["judge"]), "overruled" if item["status"] == "pass" else "upheld", len(item["stale"]),
+                clock(cuts[0][0]), clock(cuts[-1][1]), " ".join(file["file"] for file in item["stale"])))
+        undated = ["%s/%s" % (item["shot"], item["judge"]) for item in found if item["undated"]]
+        if undated:
+            print("  cannot be checked, a frame file is gone or the shot's frames have moved: %s" % " ".join(undated))
+        rowless = ["%s/%s" % (item["shot"], item["judge"]) for item in found if item["rowless"]]
+        if rowless:
+            print("  overruled, but the row is gone from overrules.json, so the fail stands and is not asked again: %s" % " ".join(rowless))
+        if args.invalidate_stale:
+            done = invalidate_stale_seconds(args.job, args.out, args.rows_only, [name for name in args.also.split(",") if name])
+            print("set aside %d (%s); rows removed from overrules.json: %s; %d frame files moved; kept in %s" % (
+                len(done["asked_again"]), " ".join(done["asked_again"]) or "none", " ".join(done["rows_removed"]) or "none",
+                done["frames_moved"], done["kept_in"] or "nothing to keep"))
+    except (QualityError, EditError) as exc:
+        print("quality: %s" % exc, file=sys.stderr)
+        return 1
+    return 0
 
 
 def standing(record: Optional[Dict[str, Any]]) -> bool:
@@ -1492,6 +1639,9 @@ def run_quality(job: Path, video: Optional[Path] = None, final: Optional[Path] =
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["second-opinion"]:
+        return second_main(argv[1:])
     parser = argparse.ArgumentParser(prog="python -m pipeline.quality", description=__doc__.splitlines()[0])
     parser.add_argument("--job", required=True, type=Path, help="job folder")
     parser.add_argument("--video", type=Path, help="rendered video without captions (default <job>/video.mp4)")
