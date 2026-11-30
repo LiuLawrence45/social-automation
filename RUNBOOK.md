@@ -68,7 +68,7 @@ A stage is skipped when it finished and nothing it reads has changed since, so a
 | posture | code, AGENT on a fail | pipeline.judge posture --no-vision: the geometry check in Studio | posture.json | no failing shot |
 | render | code | pipeline.render video: every frame, off the Studio window | video.mp4, shots.json, render_report.json | frames_rendered plus kept shots covers the video |
 | edit | code | pipeline.edit: voice, sound bed and captions | final.mp4, edit_report.json | you watched final.mp4 once |
-| quality | code | pipeline.quality: eight judges per shot and one for the whole video | quality.json, QUALITY.md, quality/sheets/ | the summary line: pass, fail, incomplete |
+| quality | code | pipeline.quality: eight judges per shot and one for the whole video; a disputed fail then goes once to a second model (claude-haiku-5-5 on ANTHROPIC_API_KEY), which upholds it or writes the overrule itself. "second_opinion": false under "make" in story.json turns that off | quality.json, QUALITY.md, quality/sheets/, quality/overrules.json | the summary line: pass, fail, incomplete, and how many fails the second opinion upheld and overruled |
 | fix | AGENT | you decide a fix for every failing shot (section 5.3); the changed shots go round again | REQUEST-fix-N.md | no shot fails, or the rest are accepted with a reason |
 | final | code | the run table; the copy when one is asked for; then cleanup | MAKE.md | final.mp4, QUALITY.md and MAKE.md exist; MAKE.md says what was copied and cleaned |
 

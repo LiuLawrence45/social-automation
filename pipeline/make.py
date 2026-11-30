@@ -19,7 +19,8 @@ Stages, in order (code unless marked AGENT):
   posture   pipeline.judge posture --no-vision: geometry in Studio. Failing shots stop with REQUEST-posture.md (AGENT)
   render    pipeline.render video: video.mp4 (Studio window on screen)
   edit      pipeline.edit: final.mp4
-  quality   pipeline.quality: quality.json, QUALITY.md
+  quality   pipeline.quality: quality.json, QUALITY.md. A disputed fail goes once to a second model (story.json make
+            second_opinion, default anthropic claude-haiku-5-5; false turns it off), which upholds or overrules it
   fix       AGENT decides a fix for each failing shot: REQUEST-fix-<round>.md; rerun after editing and the changed
             shots go through shots, checks, camera, posture, render, edit and quality again. Ends when no shot fails,
             the fix rounds run out, the spend ceiling is reached or the remaining fails are accepted (--accept)
@@ -83,6 +84,7 @@ DEFAULTS = {
 }
 SETTINGS = {"ceiling_usd": 8.0, "fix_rounds": 3, "camera_ceiling_usd": 2.0, "writer_ceiling_usd": 0.5, "writer_seconds": None, "clean": True, "copy_to": None,
             "quality": {"provider": "gemini", "model": "gemini-3.8-flash"},
+            "second_opinion": {"provider": "anthropic", "model": "claude-haiku-5-5"},
             "prices": {"elevenlabs_usd_per_1k_credits": 0.30}}
 MUSIC = {"scary": "Slow, uneasy horror film underscore for a short story told at night: a low sustained drone, sparse detuned notes far apart, "
                   "tension that builds toward the end and stops dead on the final note.",
@@ -734,9 +736,23 @@ class Make:
         args = ["--job", str(self.job), "--provider", provider, "--model", model, "--ceiling", "%.2f" % float(settings["ceiling_usd"])]
         if (self.job / "quality.json").is_file() and self.options.get("from") != "quality":
             args.append("--changed")
+        second, asked = settings.get("second_opinion") or {}, ""
+        if ((self.story().get("quality") or {}).get("second_opinion") or {}).get("model"):
+            asked = "the story's own"
+        elif second.get("model") and second["model"] != model:
+            if KEYS.get(second.get("provider")) and not os.environ.get(KEYS[second["provider"]]):
+                asked = "none, %s is not set" % KEYS[second["provider"]]
+            else:
+                args += ["--second-provider", str(second.get("provider")), "--second-model", str(second["model"])]
+                asked = str(second["model"])
         self.command("quality", "pipeline.quality", *args)
         summary = (read_json(self.job / "quality.json", {}) or {}).get("summary") or {}
-        return "%s shots: %s pass, %s fail, %s incomplete" % (summary.get("shots", "?"), summary.get("pass", "?"), summary.get("fail", "?"), summary.get("incomplete", "?"))
+        note = "%s shots: %s pass, %s fail, %s incomplete" % (summary.get("shots", "?"), summary.get("pass", "?"), summary.get("fail", "?"), summary.get("incomplete", "?"))
+        opinion = summary.get("second_opinion") or {}
+        if asked:
+            note += "; second opinion (%s): %d upheld, %d overruled" % (asked, len(opinion.get("upheld") or []), len(opinion.get("overruled") or [])) if "not set" not in asked \
+                else "; second opinion: %s" % asked
+        return note
 
     def failing(self) -> Dict[str, List[str]]:
         doc = read_json(self.job / "quality.json", {}) or {}
@@ -937,7 +953,7 @@ class Make:
                 "posture": "python -m pipeline.judge posture --job JOB --no-vision  (Studio); failing shots are a STOP (REQUEST-posture.md)",
                 "render": "python -m pipeline.render video --job JOB  (Studio window on screen)",
                 "edit": "python -m pipeline.edit --job JOB --music JOB/bed.wav  (FFmpeg with libass)",
-                "quality": "skipped (--offline)" if self.options.get("offline") else "python -m pipeline.quality --job JOB --provider gemini --model gemini-3.8-flash  (vision key)",
+                "quality": "skipped (--offline)" if self.options.get("offline") else "python -m pipeline.quality --job JOB --provider gemini --model gemini-3.8-flash --second-provider anthropic --second-model claude-haiku-5-5  (vision keys)",
                 "fix": "failing shots are a STOP for an agent (REQUEST-fix-N.md) until none fail, the rounds or the ceiling run out, or they are accepted",
                 "final": "final.mp4, QUALITY.md, MAKE.md; then delete the job's scratch (previews, tmp/, judge stills, render clips when nothing is left to fix)",
             }[stage]

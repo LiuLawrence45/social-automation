@@ -429,6 +429,30 @@ def test_cleanup_can_be_turned_off_and_skips_a_job_without_a_quality_report(tmp_
     assert run(kept, fake2) == 0 and all((kept / name).exists() for name in gone) and "cleaned" not in state_of(kept)
 
 
+def test_quality_asks_a_second_opinion_by_default(tmp_path, monkeypatch):
+    source = good_sample(tmp_path)
+    job = tmp_path / "job"
+    fake = Fake(job)
+    assert run(job, fake, "--story", str(source / "story.json"), "--to", "quality") == 0
+    call = [call for call in fake.calls if call[0] == "pipeline.quality"][0]
+    assert call[call.index("--second-provider") + 1] == "anthropic" and call[call.index("--second-model") + 1] == "claude-haiku-5-5"
+    assert "second opinion (claude-haiku-5-5): 0 upheld, 0 overruled" in state_of(job)["stages"]["quality"]["note"]
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert run(job, fake, "--from", "quality", "--to", "quality") == 0
+    assert "--second-model" not in fake.calls[-1] and "second opinion: none, ANTHROPIC_API_KEY is not set" in state_of(job)["stages"]["quality"]["note"]
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    story = json.loads((job / "story.json").read_text(encoding="utf-8"))
+    for block, where, said in (({"second_opinion": False}, "make", ""), ({"second_opinion": {"model": "gemini-3.8-flash"}}, "make", ""),
+                               ({"second_opinion": {"provider": "anthropic", "model": "another"}}, "quality", "second opinion (the story's own)")):
+        changed = dict(story)
+        changed[where] = dict(story.get(where) or {}, **block)
+        (job / "story.json").write_text(json.dumps(changed), encoding="utf-8")
+        assert run(job, fake, "--from", "quality", "--to", "quality") == 0
+        note = state_of(job)["stages"]["quality"]["note"]
+        assert "--second-model" not in fake.calls[-1] and "--second-provider" not in fake.calls[-1]
+        assert (said in note) if said else ("second opinion" not in note)
+
+
 def test_missing_key_is_named_and_offline_needs_none(tmp_path, monkeypatch):
     job = tmp_path / "job"
     fake = Fake(job)
