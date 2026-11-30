@@ -850,8 +850,7 @@ class Make:
             if record.get("status") not in ("done", "skipped"):
                 refused = "stage %s is %s" % (stage, str(record.get("status") or "not run").replace("_", " "))
                 break
-            if later and {key: value for key, value in (record.get("inputs") or {}).items() if key != "director"} != {
-                    key: value for key, value in self.hashes(stage).items() if key != "director"}:
+            if later and any((record.get("inputs") or {}).get(spec) != digest(job, spec) for spec in self.inputs(stage)):
                 refused = "what stage %s reads has changed since its last run; run pipeline.make first" % stage
                 break
         missing = [name for name in ("make.json", "story.json", "final.mp4", "QUALITY.md", "MAKE.md") if not (job / name).is_file()]
