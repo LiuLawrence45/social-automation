@@ -647,6 +647,7 @@ def test_the_second_opinion_overrules_a_disputed_fail_in_writing_and_upholds_ano
                  "- moved_by_nothing: true when something a hand should be moving moves without one"):
         assert rule in prompt
     assert '"rules": {"splayed": false, "handle_without_grip": false, "moved_by_nothing": false}' in prompt
+    assert "A defect that shows in any one frame is enough for the fail to stand" in prompt
     run = doc["runs"][-1]
     assert run["second"] == {"calls": 2, "input_tokens": 4000, "output_tokens": 400, "cost_usd": 0.02, "provider": "anthropic",
                              "model": "second-model", "asked": 2, "overruled": ["s02/posture"], "upheld": ["s03/motion"], "unanswered": []}
