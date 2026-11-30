@@ -852,7 +852,7 @@ def second_opinions(job: Path, settings: Dict[str, Any], story: Dict[str, Any], 
             if not all(image.is_file() for _, image in pairs):
                 raise QualityError("could not cut the frames")
             reply = ask(asking, budget, second_prompt(settings["judges"][key], settings, story, index, shots, [tile for tile, _ in pairs], record),
-                        [image for _, image in pairs], int(opinion.get("max_output_tokens", 1500)), job / "quality" / "manual",
+                        [image for _, image in pairs], int(opinion.get("max_output_tokens", 3000)), job / "quality" / "manual",
                         "%s_%s_second" % (shots[index]["id"], key), ("verdict",))
         except (vision.BudgetExceeded, vision.Pending, vision.VisionError, QualityError, EditError) as exc:
             return {"status": "error", "by": who, "answers": record["reason"], "reason": "not asked: %s" % str(exc)[:200]}

@@ -17,7 +17,7 @@
     "margin": 1,
     "frames": 6,
     "tile_height": 1280,
-    "max_output_tokens": 1500,
+    "max_output_tokens": 3000,
     "rules": [
       "posture.splayed",
       "posture.handle_without_grip",
