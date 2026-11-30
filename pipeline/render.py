@@ -14,10 +14,13 @@ Usage (Studio open on a place with the sets built, MCP server enabled):
   python -m pipeline.render still --job <folder> --frame N --out frame.png
   python -m pipeline.render sheet --job <folder> [--out sheet.jpg] [--cols 8] [--at 0.5] [--shots a,b]
   python -m pipeline.render video --job <folder> [--shots a,b] [--force] [--reuse]
+  python -m pipeline.render keys --job <folder> [--upgrade]     which kept shots are current (no Studio needed)
 
 video writes <job>/video.mp4 (1080x1920, no audio), <job>/shots.json and <job>/render_report.json.
-Each shot is kept as <job>/render/<id>.h264 and rendered again only when its entry in timeline.json,
-the cast or the director source changed (--reuse ignores director source changes, --force renders all).
+Each shot is kept as <job>/render/<id>.h264 and rendered again only when something it is built from changed:
+its entry in timeline.json, the look of a character it stages, a pose it names, its set, the timeline defaults,
+the library or the director's own source. A pose or a set the shot does not use leaves it kept. --reuse also
+keeps shots across changes to the director's source; --force renders every shot.
 """
 from __future__ import annotations
 
@@ -37,7 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import judge, posture, story
 from .edit import ffmpeg_bin
-from .studio import Director, DirectorError, connect, director_hash, use_job
+from .studio import Director, DirectorError, connect, director_hash, shot_uses, source_hash, use_job
 from .studio_mcp import MCPError
 
 REPO = Path(__file__).resolve().parent.parent
@@ -446,10 +449,53 @@ def command_sheet(stage: Stage, args: argparse.Namespace) -> Dict[str, Any]:
     return {"out": str(out), "shots": ["%d %s" % (number + args.number_from, shot["id"]) for number, shot in enumerate(shots)]}
 
 
-def shot_key(shot: Dict[str, Any], timeline: Dict[str, Any], stage: Stage, reuse: bool) -> str:
-    basis = {"shot": shot, "cast": timeline["cast"], "fps": timeline["fps"], "roll": stage.roll, "crop": stage.crop_size(),
-             "director": "" if reuse else director_hash()}
-    return hashlib.sha1(json.dumps(basis, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+def shot_states(folder: Path, timeline: Dict[str, Any], roll: float, crop: Sequence[int]) -> Dict[str, Dict[str, Any]]:
+    """For each shot: the key of what it is built from now, whether the clip kept in the folder was rendered from
+    the same ("current"), and whether the director's source has changed since ("older").
+
+    A key file holds "2 <key> <director source>". A file in the earlier form (one key that also covered the whole
+    director, or left it out under --reuse) counts as current while that earlier key still matches, and is marked
+    "earlier" to be rewritten; one made under --reuse does not say which director source rendered it, so it is "older".
+    """
+    uses, source, whole, states = shot_uses(timeline), source_hash(), director_hash(), {}
+    for shot in timeline["shots"]:
+        basis = {"shot": shot, "uses": uses[shot["id"]], "fps": timeline["fps"], "roll": roll, "crop": list(crop)}
+        state = {"key": hashlib.sha1(json.dumps(basis, sort_keys=True).encode("utf-8")).hexdigest()[:16], "current": False, "older": False}
+        clip, key_file = folder / (shot["id"] + ".h264"), folder / (shot["id"] + ".key")
+        words = key_file.read_text().split() if clip.exists() and key_file.exists() else []
+        if words[:2] == ["2", state["key"]]:
+            state.update(current=True, older=words[2:3] != [source])
+        elif len(words) == 1:
+            for director in (whole, ""):
+                earlier = {"shot": shot, "cast": timeline["cast"], "fps": timeline["fps"], "roll": roll, "crop": list(crop), "director": director}
+                if words[0] == hashlib.sha1(json.dumps(earlier, sort_keys=True).encode("utf-8")).hexdigest()[:16]:
+                    state.update(current=True, earlier=True, older=not director)
+        states[shot["id"]] = state
+    return states
+
+
+def command_keys(args: argparse.Namespace) -> Dict[str, Any]:
+    """Say which kept shots a render would keep, from the roll and crop of the last render: "stale" shots render again,
+    "older_director" shots are kept only under --reuse. --upgrade rewrites key files in the earlier form, and the
+    posture record's key, while they still match."""
+    job = Path(args.job)
+    timeline = load_timeline(job)
+    try:
+        with open(job / "render_report.json", "r", encoding="utf-8") as handle:
+            last = json.load(handle)
+        roll, crop = last["roll"], last["calibration"]["crop"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RenderError("%s has no render on record to compare with" % job)
+    states = shot_states(job / "render", timeline, roll, crop)
+    earlier = [shot_id for shot_id, state in states.items() if state.get("earlier")]
+    result = {"shots": len(states), "current": sum(1 for state in states.values() if state["current"] and not state["older"]),
+              "stale": [shot_id for shot_id, state in states.items() if not state["current"]],
+              "older_director": [shot_id for shot_id, state in states.items() if state["current"] and state["older"]], "earlier_form": len(earlier)}
+    if args.upgrade:
+        for shot_id in earlier:
+            (job / "render" / (shot_id + ".key")).write_text("2 %s %s" % (states[shot_id]["key"], "unknown" if states[shot_id]["older"] else source_hash()))
+        result["posture_key_upgraded"] = posture.upgrade_key(job, load_timeline(job, judged=False))
+    return result
 
 
 def command_video(stage: Stage, args: argparse.Namespace) -> Dict[str, Any]:
@@ -474,17 +520,22 @@ def command_video(stage: Stage, args: argparse.Namespace) -> Dict[str, Any]:
     folder = job / "render"
     folder.mkdir(exist_ok=True)
     only = {shot["id"] for shot in pick_shots(timeline, args.shots)} if args.shots else None
-    rendered, kept, frames_done = [], [], 0
+    states, source = shot_states(folder, timeline, stage.roll, stage.crop_size()), source_hash()
+    rendered, kept, older, frames_done = [], [], [], 0
     capture_seconds = 0.0
     for position in by_set(timeline["shots"]):
         shot = timeline["shots"][position]
         target = folder / (shot["id"] + ".h264")
         key_file = folder / (shot["id"] + ".key")
-        key = shot_key(shot, timeline, stage, args.reuse)
-        current = target.exists() and key_file.exists() and key_file.read_text().strip() == key
-        wanted = (only is None and (args.force or not current)) or (only is not None and (shot["id"] in only or not target.exists()))
+        state = states[shot["id"]]
+        stale = not state["current"] or (state["older"] and not args.reuse)
+        wanted = (only is None and (args.force or stale)) or (only is not None and (shot["id"] in only or not target.exists()))
         if not wanted:
             kept.append(shot["id"])
+            if state.get("earlier"):
+                key_file.write_text("2 %s %s" % (state["key"], "unknown" if state["older"] else source))
+            if state["current"] and state["older"]:
+                older.append(shot["id"])
             continue
         began = time.time()
         encoders = []  # type: List[subprocess.Popen]
@@ -506,7 +557,7 @@ def command_video(stage: Stage, args: argparse.Namespace) -> Dict[str, Any]:
                 encoders[0].stdin.close()
                 if encoders[0].wait() != 0:
                     raise RenderError("FFmpeg failed while encoding shot %s" % shot["id"])
-        key_file.write_text(key)
+        key_file.write_text("2 %s %s" % (state["key"], source))
         rendered.append(shot["id"])
         capture_seconds += time.time() - began
         print("shot %s: %d frames in %.1f s" % (shot["id"], shot["frame_end"] - shot["frame_start"], time.time() - began), flush=True)
@@ -524,6 +575,7 @@ def command_video(stage: Stage, args: argparse.Namespace) -> Dict[str, Any]:
         json.dump(story.shots_handoff(timeline), handle, indent=1)
     report = {
         "frames_total": timeline["frames"], "frames_rendered": frames_done, "shots_rendered": rendered, "shots_kept": len(kept),
+        "shots_kept_from_older_director": older,
         "seconds_total": round(time.time() - started, 2), "seconds_capturing": round(capture_seconds, 2),
         "frames_per_second": round(frames_done / capture_seconds, 2) if capture_seconds else None,
         "captures": stage.captures, "recaptures_waiting_for_frame": stage.retries, "calibration": calibration,
@@ -559,10 +611,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     video = sub.add_parser("video")
     video.add_argument("--job", required=True)
     video.add_argument("--shots")
-    video.add_argument("--force", action="store_true")
-    video.add_argument("--reuse", action="store_true")
+    video.add_argument("--force", action="store_true", help="render every shot again")
+    video.add_argument("--reuse", action="store_true", help="keep shots across changes to the director's own source; what a shot is built from still counts")
     video.add_argument("--crf", type=int, default=14)
     video.add_argument("--skip-posture", action="store_true", help="render even when shots fail the posture check")
+    keys = sub.add_parser("keys")
+    keys.add_argument("--job", required=True)
+    keys.add_argument("--upgrade", action="store_true", help="rewrite key files and the posture record's key from the earlier form while they still match")
     args = parser.parse_args(argv)
     stage = None
     try:
@@ -573,6 +628,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(helper("list"), indent=1))
             return 0
         use_job(getattr(args, "job", None))
+        if args.command == "keys":
+            print(json.dumps(command_keys(args), indent=1))
+            return 0
         stage = open_stage(args)
         if args.command == "calibrate":
             result = stage.calibrate()

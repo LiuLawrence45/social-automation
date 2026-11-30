@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from . import vision
 from .edit import ffmpeg_bin
-from .studio import LIBRARY_DIR, director_hash
+from .studio import LIBRARY_DIR, director_hash, shot_uses, source_hash
 
 SAMPLES = (0.0, 0.25, 0.5, 0.75, 1.0)
 MOMENTS = (0.1, 0.5, 0.9)
@@ -264,9 +264,14 @@ def parse(data: Optional[Dict[str, Any]], count: int) -> Optional[Dict[str, Any]
     return {"frames": frames[:count], "lowest": lowest, "verdict": str((data or {}).get("verdict", ""))}
 
 
-def key_for(timeline: Dict[str, Any], cameras: Dict[str, Dict[str, Any]]) -> str:
-    """Changes whenever staging, timing, a chosen camera or the director does, so a stale record is not trusted."""
-    basis = {"cast": timeline.get("cast"), "director": director_hash(),
+def key_for(timeline: Dict[str, Any], cameras: Dict[str, Dict[str, Any]], earlier: bool = False) -> str:
+    """Changes whenever staging, timing, a chosen camera or anything a shot is built from does, so a stale record is not trusted.
+
+    A pose or a set that no shot uses leaves it alone, and the director's own source is recorded beside it. earlier
+    gives the key in its earlier form, which covered the whole director; a record that carries it is trusted while
+    it still matches.
+    """
+    basis = {"cast": timeline.get("cast"), "director": director_hash() if earlier else shot_uses(timeline),
              "shots": [{k: shot.get(k) for k in ("id", "set", "cast", "props", "set_state", "frame_start", "frame_end")} for shot in timeline["shots"]],
              "cameras": {shot["id"]: cameras.get(shot["id"], shot.get("camera")) for shot in timeline["shots"]}}
     return hashlib.sha1(json.dumps(basis, sort_keys=True).encode("utf-8")).hexdigest()[:16]
@@ -321,7 +326,7 @@ def check_shots(job: Path, stager: Any, cfg: Dict[str, Any], shots: Optional[Seq
     def save() -> None:
         ordered = [entries[i] for i in known if i in entries]
         usage = judge._merge_usage(record.get("usage"), budget.summary())
-        doc["posture"] = {"version": 1, "key": key, "threshold": opts["threshold"], "samples": opts["samples"], "moments": opts["moments"],
+        doc["posture"] = {"version": 1, "key": key, "source": source_hash(), "threshold": opts["threshold"], "samples": opts["samples"], "moments": opts["moments"],
                           "vision": use_vision, "model": cfg.get("model") if use_vision else None, "shots": ordered,
                           "summary": summarise(ordered), "usage": usage}
         judge._write_judge(job, doc)
@@ -389,6 +394,17 @@ def check_shots(job: Path, stager: Any, cfg: Dict[str, Any], shots: Optional[Seq
     return doc
 
 
+def record_current(job: Path, timeline: Dict[str, Any]) -> bool:
+    """Whether the posture record was measured on this staging, these cameras, what the shots are built from and this director source."""
+    from . import judge
+    record, cameras = judge._load_judge(Path(job)).get("posture"), judge.chosen_cameras(Path(job))
+    if not isinstance(record, dict):
+        return False
+    if record.get("key") == key_for(timeline, cameras, earlier=True):
+        return True
+    return record.get("key") == key_for(timeline, cameras) and record.get("source") == source_hash()
+
+
 def require_clean(job: Path, timeline: Dict[str, Any], story: Dict[str, Any]) -> None:
     """Refuse a render while any shot fails the posture check or the record is missing or out of date."""
     if not enabled(story):
@@ -397,7 +413,7 @@ def require_clean(job: Path, timeline: Dict[str, Any], story: Dict[str, Any]) ->
     record = judge._load_judge(Path(job)).get("posture")
     if not isinstance(record, dict) or not record.get("shots"):
         raise PostureError("no posture check on record; run python -m pipeline.judge posture --job %s" % job)
-    if record.get("key") != key_for(timeline, judge.chosen_cameras(Path(job))):
+    if not record_current(job, timeline):
         raise PostureError("staging, cameras or the director changed since the posture check; run python -m pipeline.judge posture --job %s" % job)
     checked = {entry["id"] for entry in record["shots"]}
     missing = [shot["id"] for shot in timeline["shots"] if shot["id"] not in checked]
@@ -406,6 +422,18 @@ def require_clean(job: Path, timeline: Dict[str, Any], story: Dict[str, Any]) ->
     failed = (record.get("summary") or {}).get("failed_ids") or []
     if failed:
         raise PostureError("shots failing the posture check: %s (re-pose them and run the check again, or pass --skip-posture)" % ", ".join(failed))
+
+
+def upgrade_key(job: Path, timeline: Dict[str, Any]) -> bool:
+    """Rewrite the record's key from its earlier form while it still matches; says whether it did."""
+    from . import judge
+    doc = judge._load_judge(Path(job))
+    record, cameras = doc.get("posture"), judge.chosen_cameras(Path(job))
+    if not isinstance(record, dict) or record.get("key") != key_for(timeline, cameras, earlier=True):
+        return False
+    record.update(key=key_for(timeline, cameras), source=source_hash())
+    judge._write_judge(Path(job), doc)
+    return True
 
 
 def table(record: Dict[str, Any]) -> str:

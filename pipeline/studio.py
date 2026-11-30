@@ -120,6 +120,59 @@ def director_hash() -> str:
     return digest.hexdigest()[:16]
 
 
+def source_hash() -> str:
+    """The director's own source (studio/director/*.luau), without the sets, the library or any pose."""
+    digest = hashlib.sha1()
+    for path in sorted(DIRECTOR_DIR.glob("*.luau")):
+        digest.update(path.name.encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def _strings(value: Any, found: set) -> None:
+    if isinstance(value, str):
+        found.add(value)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            found.add(str(key))
+            _strings(item, found)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _strings(item, found)
+
+
+def shot_uses(timeline: Dict[str, Any]) -> Dict[str, str]:
+    """For each shot, a hash of what its picture is built from besides its own timeline entry.
+
+    That is the look of the characters it stages, the poses it names (and the default stand and walk), the source
+    and wording of its set, the timeline defaults and the rest of the library. A pose or a set that the shot does
+    not use is left out, so editing one leaves the shot's kept render and checks current. The director's own
+    source is not part of it; source_hash() says that.
+    """
+    library = load_library()
+    poses = library.get("avatar_poses") or {}
+    always = {"_defaults"} | {str(name) for name in (poses.get("_defaults") or {}).values()}
+    rest = hashlib.sha1()
+    for path in sorted(LIBRARY_DIR.glob("*.json")):
+        if path.name != "avatar_poses.json":
+            rest.update(path.name.encode("utf-8"))
+            rest.update(path.read_bytes())
+    sets = {name: hashlib.sha1(path.read_bytes()).hexdigest() for name, path in set_files().items()}
+    cast = timeline.get("cast") if isinstance(timeline.get("cast"), dict) else {}
+    out = {}
+    for shot in timeline.get("shots") or []:
+        found = set()  # type: set
+        _strings(shot, found)
+        named = {piece for text in found for piece in text.split("+")} | always
+        here = {actor.get("who") for actor in shot.get("cast") or [] if isinstance(actor, dict)}
+        basis = {"cast": {who: look for who, look in cast.items() if who in here},
+                 "poses": {name: poses[name] for name in sorted(named) if name in poses},
+                 "set": sets.get(str(shot.get("set"))), "wording": set_text(), "defaults": timeline.get("defaults"),
+                 "library": rest.hexdigest()}
+        out[str(shot["id"])] = hashlib.sha1(json.dumps(basis, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return out
+
+
 def install_chunk() -> str:
     """One Luau chunk that defines every director module and the library and keeps them in shared.__director.
 

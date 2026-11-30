@@ -1,10 +1,11 @@
+import hashlib
 import json
 import shutil
 from pathlib import Path
 
 import pytest
 
-from pipeline import bed, checks, judge, make, story as story_mod
+from pipeline import bed, checks, judge, make, posture, story as story_mod, studio
 
 SAMPLE = Path(__file__).resolve().parent.parent / "examples" / "found-box"
 STAGE_ORDER = ["pipeline.sound", "pipeline.judge shots", "pipeline.judge posture", "pipeline.render video", "pipeline.edit", "pipeline.quality"]
@@ -60,7 +61,9 @@ class Fake:
             (job / "judge.json").write_text(json.dumps(dict(old, shots=shots, usage={"cost_usd": old["usage"]["cost_usd"] + cost}, config={"model": "m"}, variety={"problems": []})), encoding="utf-8")
         elif module == "pipeline.judge" and args[0] == "posture":
             doc = json.loads((job / "judge.json").read_text(encoding="utf-8"))
-            doc["posture"] = {"shots": [{"id": shot_id, "reasons": ["floating: a prop touches nothing"]} for shot_id in self.posture_failed],
+            studio.use_job(job)
+            doc["posture"] = {"key": posture.key_for(json.loads((job / "timeline.json").read_text(encoding="utf-8")), judge.chosen_cameras(job)), "source": studio.source_hash(),
+                              "shots": [{"id": shot_id, "reasons": ["floating: a prop touches nothing"]} for shot_id in self.posture_failed],
                               "summary": {"shots": len(doc["shots"]), "failed": len(self.posture_failed), "failed_ids": list(self.posture_failed)}}
             (job / "judge.json").write_text(json.dumps(doc), encoding="utf-8")
             (job / "posture.json").write_text(json.dumps({"version": 1, "shots": {}}), encoding="utf-8")
@@ -193,6 +196,45 @@ def test_rerun_skips_finished_stages_and_from_reruns(tmp_path):
     assert run(job, fake, "--from", "edit") == 0
     assert [call[0] for call in fake.calls[done:]] == ["pipeline.edit", "pipeline.quality"]
     assert "--changed" in fake.calls[-1]
+
+
+def test_a_pose_or_set_edit_reaches_only_the_shots_that_use_it(tmp_path):
+    job = tmp_path / "job"
+    fake = Fake(job)
+    assert run(job, fake, "--story", str(good_sample(tmp_path) / "story.json")) == 0
+
+    def again(*args):
+        before = len(fake.calls)
+        assert run(job, fake, *args) == 0
+        calls = fake.calls[before:]
+        shots = [call[call.index("--shots") + 1] if "--shots" in call else "every shot" for call in calls if call[0] == "pipeline.judge"]
+        return shots, [call for call in calls if call[0] == "pipeline.render"]
+
+    (job / "poses.json").write_text(json.dumps({"lean": {"joints": {}}}), encoding="utf-8")
+    shots, renders = again()
+    assert shots == [] and len(renders) == 1 and "--force" not in renders[0]
+    (job / "poses.json").write_text(json.dumps({"lean": {"joints": {}}, "shrug": {"joints": {}}}), encoding="utf-8")
+    assert again()[0] == ["s03,s05", "s03,s05"]
+    (job / "sets").mkdir()
+    (job / "sets" / "lobby.luau").write_text((SAMPLE.parent.parent / "studio" / "director" / "sets" / "lobby.luau").read_text(encoding="utf-8") + "\n-- a lamp\n", encoding="utf-8")
+    assert again()[0] == ["s04,s05", "s04,s05"]
+    # A record written before each shot carried what it uses still picks the changed shot while its one shared hash matches.
+    timeline, state = json.loads((job / "timeline.json").read_text(encoding="utf-8")), state_of(job)
+    shared = hashlib.sha1(json.dumps([timeline.get("cast"), timeline.get("defaults"), make.digest(job, "sets/"), make.digest(job, "poses.json")], sort_keys=True).encode("utf-8")).hexdigest()
+    marks = {shot["id"]: hashlib.sha1(json.dumps({key: value for key, value in shot.items() if key != "index"}, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+             for shot in timeline["shots"]}
+    state["staged"] = {stage: {"shared": shared, "shots": marks} for stage in ("camera", "posture")}
+    (job / "make.json").write_text(json.dumps(state), encoding="utf-8")
+    shotlist = json.loads((job / "shotlist.json").read_text(encoding="utf-8"))
+    shotlist["shots"][5]["cast"][0]["action"] = "hesitate"
+    (job / "shotlist.json").write_text(json.dumps(shotlist), encoding="utf-8")
+    assert again()[0] == ["s06", "s06"] and "uses" in state_of(job)["staged"]["camera"]
+    state = state_of(job)
+    state["staged"] = {stage: {"shared": shared, "shots": marks} for stage in ("camera", "posture")}
+    (job / "make.json").write_text(json.dumps(state), encoding="utf-8")
+    (job / "poses.json").write_text(json.dumps({"lean": {"joints": {}}}), encoding="utf-8")
+    assert again()[0] == ["every shot", "every shot"]
+    assert "--force" in again("--from", "render")[1][0]
 
 
 def test_to_stops_after_a_stage(tmp_path):

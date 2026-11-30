@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import struct
+from pathlib import Path
 
 import pytest
 
-from pipeline import render
+from pipeline import posture, render, studio
 
 
 def bmp(width, height, pixel, bits=24, top_down=False):
@@ -114,3 +118,136 @@ def test_a_timeline_built_from_an_older_shot_list_is_refused(tmp_path):
     (tmp_path / "shotlist.json").write_text('{"shots": [{"id": "a"}]}')
     with pytest.raises(render.RenderError, match="pipeline.story timeline"):
         render.load_timeline(tmp_path)
+
+
+class KeptStage:
+    """Stands in for Studio: a shot that is captured gets a clip, and nothing is drawn."""
+    roll, captures, retries = 90.0, 0, 0
+
+    def __init__(self, job, timeline):
+        self.job, self.timeline = job, timeline
+        self.director = argparse.Namespace(load=lambda timeline: None, installs=0)
+
+    def crop_size(self):
+        return (1496, 842)
+
+    def calibrate(self):
+        return {"crop": [1496, 842]}
+
+    def capture(self, frames, encode):
+        shot = [shot for shot in self.timeline["shots"] if shot["frame_start"] == frames[0]][0]
+        (self.job / "render" / (shot["id"] + ".h264")).write_bytes(shot["id"].encode("utf-8"))
+        return {"frames": len(frames)}
+
+
+@pytest.fixture
+def kept_job(tmp_path, monkeypatch):
+    director = tmp_path / "director"
+    (director / "sets").mkdir(parents=True)
+    (director / "util.luau").write_text("return {}")
+    for name in ("hall", "room"):
+        (director / "sets" / (name + ".luau")).write_text("-- " + name)
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "poses.json").write_text(json.dumps({"lean": {"joints": {"Head": [0, 10, 0]}}, "wave": {"joints": {"Head": [0, 20, 0]}}}))
+    shots = [{"id": "a", "set": "hall", "cast": [{"who": "me", "pose": "lean"}]},
+             {"id": "b", "set": "hall", "cast": [{"who": "you", "pose": "wave"}]},
+             {"id": "c", "set": "room"},
+             {"id": "d", "set": "room", "cast": [{"who": "me", "pose": [{"t": 0, "pose": "stand+wave"}]}]}]
+    for index, shot in enumerate(shots):
+        shot.update(frame_start=index * 30, frame_end=index * 30 + 30, start=float(index), end=float(index + 1))
+    timeline = {"fps": 30, "width": 1080, "height": 1920, "duration": 4.0, "frames": 120, "shots": shots,
+                "cast": {"me": {"rig": "avatar", "bundle": 1}, "you": {"rig": "avatar", "bundle": 2}}}
+    (job / "timeline.json").write_text(json.dumps(timeline))
+    monkeypatch.setattr(studio, "DIRECTOR_DIR", director)
+    monkeypatch.setattr(studio, "_JOB", job)
+    monkeypatch.setattr(render, "ffmpeg_bin", lambda: "ffmpeg")
+    monkeypatch.setattr(render.subprocess, "run", lambda command, **kwargs: Path(command[-1]).write_bytes(b"video"))
+    return job
+
+
+def render_again(job, **options):
+    timeline = json.loads((job / "timeline.json").read_text())
+    args = argparse.Namespace(**dict({"job": str(job), "shots": None, "force": False, "reuse": False, "crf": 14, "skip_posture": False}, **options))
+    return render.command_video(KeptStage(job, timeline), args)
+
+
+def keys(job, capsys, *extra):
+    capsys.readouterr()
+    assert render.main(["keys", "--job", str(job)] + list(extra)) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def rewrite(path, change):
+    data = json.loads(path.read_text())
+    change(data)
+    path.write_text(json.dumps(data))
+
+
+def test_a_shot_is_rendered_again_only_when_something_it_is_built_from_changed(kept_job):
+    job = kept_job
+    assert render_again(job)["shots_rendered"] == ["a", "b", "c", "d"]
+    report = render_again(job)
+    assert report["shots_rendered"] == [] and report["shots_kept"] == 4 and report["shots_kept_from_older_director"] == []
+    rewrite(job / "poses.json", lambda poses: poses["wave"]["joints"].update(Head=[0, 25, 0]))
+    assert render_again(job)["shots_rendered"] == ["b", "d"]
+    rewrite(job / "poses.json", lambda poses: poses.update(bow={"joints": {"Head": [30, 0, 0]}}))
+    assert render_again(job)["shots_rendered"] == []
+    (studio.DIRECTOR_DIR / "sets" / "room.luau").write_text("-- room, with a lamp")
+    assert render_again(job)["shots_rendered"] == ["c", "d"]
+    rewrite(job / "timeline.json", lambda timeline: timeline["cast"]["you"].update(hair_fit={"scale": [1.1, 1, 1.2]}))
+    assert render_again(job)["shots_rendered"] == ["b"]
+    rewrite(job / "timeline.json", lambda timeline: timeline["shots"][0]["cast"][0].update(face="scared"))
+    assert render_again(job)["shots_rendered"] == ["a"]
+    rewrite(job / "timeline.json", lambda timeline: timeline.update(defaults={"lights": {"hall": {"sky": {"level": 0.2}}}}))
+    assert render_again(job)["shots_rendered"] == ["a", "b", "c", "d"]
+
+
+def test_a_director_fix_renders_every_shot_again_unless_shots_are_reused(kept_job, capsys):
+    job = kept_job
+    render_again(job)
+    (studio.DIRECTOR_DIR / "util.luau").write_text("return { fixed = true }")
+    listed = keys(job, capsys)
+    assert listed["current"] == 0 and listed["stale"] == [] and listed["older_director"] == ["a", "b", "c", "d"]
+    report = render_again(job, reuse=True)
+    assert report["shots_rendered"] == [] and report["shots_kept_from_older_director"] == ["a", "b", "c", "d"]
+    rewrite(job / "timeline.json", lambda timeline: timeline["shots"][2].update(lights={"lamp": {"level": 2}}))
+    report = render_again(job, reuse=True)
+    assert report["shots_rendered"] == ["c"] and report["shots_kept_from_older_director"] == ["a", "b", "d"]
+    report = render_again(job)
+    assert report["shots_rendered"] == ["a", "b", "d"] and report["shots_kept_from_older_director"] == []
+    assert render_again(job)["shots_rendered"] == []
+    assert render_again(job, force=True)["shots_rendered"] == ["a", "b", "c", "d"]
+
+
+def test_a_key_in_the_earlier_form_keeps_its_shot_while_it_still_matches(kept_job, capsys):
+    job = kept_job
+    render_again(job)
+    timeline = render.load_timeline(job)
+
+    def earlier(shot, director=None):
+        basis = {"shot": shot, "cast": timeline["cast"], "fps": 30, "roll": 90.0, "crop": (1496, 842),
+                 "director": studio.director_hash() if director is None else director}
+        return hashlib.sha1(json.dumps(basis, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+    for shot in timeline["shots"]:
+        (job / "render" / (shot["id"] + ".key")).write_text(earlier(shot))
+    assert keys(job, capsys) == {"shots": 4, "current": 4, "stale": [], "older_director": [], "earlier_form": 4}
+    (job / "judge.json").write_text(json.dumps({"posture": {"key": posture.key_for(render.load_timeline(job, judged=False), {}, earlier=True), "shots": [{"id": "a"}]}}))
+    assert posture.record_current(job, render.load_timeline(job, judged=False))
+    assert keys(job, capsys, "--upgrade")["posture_key_upgraded"] is True
+    assert (job / "render" / "a.key").read_text().split()[0] == "2" and render_again(job)["shots_rendered"] == []
+    record = json.loads((job / "judge.json").read_text())["posture"]
+    assert record["key"] == posture.key_for(render.load_timeline(job, judged=False), {}) and record["source"] == studio.source_hash()
+    rewrite(job / "poses.json", lambda poses: poses.update(bow={"joints": {"Head": [30, 0, 0]}}))
+    assert posture.record_current(job, render.load_timeline(job, judged=False))
+    # A key made under --reuse left the director out: it keeps its shot only under --reuse.
+    (job / "render" / "c.key").write_text(earlier(timeline["shots"][2], director=""))
+    assert keys(job, capsys)["older_director"] == ["c"] and render_again(job, reuse=True)["shots_rendered"] == []
+    assert (job / "render" / "c.key").read_text().split()[2] == "unknown" and render_again(job)["shots_rendered"] == ["c"]
+    # Once the director has changed, a key in the earlier form no longer matches and its shot is rendered again.
+    for shot in timeline["shots"][:2]:
+        (job / "render" / (shot["id"] + ".key")).write_text(earlier(shot))
+    (studio.DIRECTOR_DIR / "util.luau").write_text("return { fixed = true }")
+    assert render_again(job, reuse=True)["shots_rendered"] == ["a", "b"]
+    assert not posture.record_current(job, render.load_timeline(job, judged=False))

@@ -176,8 +176,10 @@ The four requests are the same work at four moments: the earlier a failure is ca
 5. Check before paying for a render: O/run.sh pipeline.checks --job JOB, then a preview of the changed shots with
    --check.
 6. Run the program again. It rebuilds the timeline, re-judges the cameras and geometry of the changed shots only,
-   re-renders them, edits, and judges only what changed. A change to poses.json or a set file touches every shot
-   that uses it, so every camera is judged again: prefer shot-level fixes late in a job.
+   re-renders them, edits, and judges only what changed. A shot counts as changed when its own entry changed, or the
+   look of a character it stages, a pose it names, or its set. So a new pose in poses.json touches no shot until a
+   shot names it, a changed pose touches the shots that name it, and a changed set file touches the shots in that
+   set. O/run.sh pipeline.render keys --job JOB lists the shots the next render would do again, without Studio.
 7. The loop ends when no shot fails, after 3 fix requests (--fix-rounds), at the spend ceiling, or when you accept
    the rest. What still fails is listed in MAKE.md and QUALITY.md; say so in your report.
 

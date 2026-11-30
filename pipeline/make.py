@@ -641,14 +641,26 @@ class Make:
 
     def changed_shots(self, stage: str) -> Optional[List[str]]:
         """Shot ids whose staging changed since this stage last finished; None means every shot."""
+        from . import studio
         timeline = read_json(self.job / "timeline.json", {}) or {}
-        shared = hashlib.sha1(json.dumps([timeline.get("cast"), timeline.get("defaults"), digest(self.job, "sets/"), digest(self.job, "poses.json")], sort_keys=True).encode("utf-8")).hexdigest()
-        now = {shot["id"]: hashlib.sha1(json.dumps({key: value for key, value in shot.items() if key not in ("index",)}, sort_keys=True).encode("utf-8")).hexdigest()[:16]
-               for shot in timeline.get("shots") or []}
+        studio.use_job(self.job)
+        uses = studio.shot_uses(timeline)
+        shots = [{key: value for key, value in shot.items() if key != "index"} for shot in timeline.get("shots") or []]
+
+        def mark(value: Any) -> str:
+            return hashlib.sha1(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+        now = {shot["id"]: mark([shot, uses[shot["id"]]]) for shot in shots}
         seen = (self.state.get("staged") or {}).get(stage) or {}
-        self.pending_staged = {"shared": shared, "shots": now}
-        if getattr(self, "forced", False) or seen.get("shared") != shared or not seen.get("shots"):
+        self.pending_staged = {"uses": True, "shots": now}
+        if getattr(self, "forced", False) or not seen.get("shots"):
             return None
+        if "shared" in seen:
+            # A record from before each shot carried what it uses: one hash stood for the cast, the defaults and every set and pose of the job.
+            shared = hashlib.sha1(json.dumps([timeline.get("cast"), timeline.get("defaults"), digest(self.job, "sets/"), digest(self.job, "poses.json")], sort_keys=True).encode("utf-8")).hexdigest()
+            if seen["shared"] != shared:
+                return None
+            now = {shot["id"]: mark(shot) for shot in shots}
         return [shot_id for shot_id, value in now.items() if seen["shots"].get(shot_id) != value]
 
     def remember_staged(self, stage: str) -> None:
@@ -697,8 +709,11 @@ class Make:
             return "skipped: story.json judge.posture is off"
         changed = self.changed_shots("posture")
         if changed is not None and not changed and not self.options.get("from"):
-            self.remember_staged("posture")
-            return "no shot's staging changed; the geometry on record stands"
+            from . import posture as posture_mod
+            if posture_mod.record_current(self.job, read_json(self.job / "timeline.json", {}) or {}):
+                self.remember_staged("posture")
+                return "no shot's staging changed; the geometry on record stands"
+            changed = None  # the record was measured on another director or library, so a render would refuse it
         args = ["posture", "--job", str(self.job), "--no-vision"] + (["--shots", ",".join(changed)] if changed else [])
         code = self.command("posture", "pipeline.judge", *args, ok=(0, 1))
         self.remember_staged("posture")
