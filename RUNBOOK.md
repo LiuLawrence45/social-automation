@@ -103,6 +103,12 @@ to tell it is done. Do it, then run the command line again. A finished request m
 | render: the Studio window is not on screen, or a calibration error | tell the Captain; only the Studio owner touches the window |
 | a timeline built from an older shot list is refused | run the program again; the shots stage rebuilds the timeline |
 
+A fix to the director's own source (studio/director/*.luau) does not render kept shots again: the render stage
+keeps every shot whose own staging, poses and set are unchanged, and its line in the run table says how many kept
+shots were rendered before the source last changed. When a director fix changes the picture, the pipeline's owner
+says so in the message that announces the sync, and a job that wants the fix runs --from render, which renders
+every shot again and so has every shot judged again.
+
 To run a stage again on purpose use --from STAGE. --from script copies the story again over JOB/story.json, so
 make story edits in the source file or avoid --from script. Spend already made is never refunded by a rerun.
 

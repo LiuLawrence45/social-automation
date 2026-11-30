@@ -739,10 +739,12 @@ class Make:
         return "geometry clean for %s shots" % (len(changed) if changed else (record.get("summary") or {}).get("shots", "all"))
 
     def stage_render(self) -> str:
-        self.command("render", "pipeline.render", "video", "--job", str(self.job), *(["--force"] if self.options.get("from") == "render" else []))
+        self.command("render", "pipeline.render", "video", "--job", str(self.job), "--force" if self.options.get("from") == "render" else "--reuse")
         report = read_json(self.job / "render_report.json", {}) or {}
-        return "%s of %s frames rendered at %s fps, %s shots kept" % (report.get("frames_rendered", "?"), report.get("frames_total", "?"),
-                                                                    report.get("frames_per_second", "?"), report.get("shots_kept", 0))
+        older = len(report.get("shots_kept_from_older_director") or [])
+        return "%s of %s frames rendered at %s fps, %s shots kept%s" % (
+            report.get("frames_rendered", "?"), report.get("frames_total", "?"), report.get("frames_per_second", "?"), report.get("shots_kept", 0),
+            "; %d of them were rendered before the director's source last changed (--from render renders every shot again)" % older if older else "")
 
     def stage_edit(self) -> str:
         args = ["--job", str(self.job)] + (["--music", str(self.job / "bed.wav")] if (self.job / "bed.wav").is_file() else [])

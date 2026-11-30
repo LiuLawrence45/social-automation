@@ -14,12 +14,13 @@ STAGE_ORDER = ["pipeline.sound", "pipeline.judge shots", "pipeline.judge posture
 class Fake:
     """Stands in for every stage command: writes what the real stage would, with no Studio, key or network."""
 
-    def __init__(self, job, failing=None, head=0.3, posture_failed=None):
+    def __init__(self, job, failing=None, head=0.3, posture_failed=None, older=()):
         self.job = Path(job)
         self.calls = []
         self.failing = failing or {}
         self.head = head
         self.posture_failed = posture_failed or []
+        self.older = list(older)
         self.envs = []
 
     def __call__(self, command, cwd, env, log):
@@ -72,7 +73,7 @@ class Fake:
             timeline = json.loads((job / "timeline.json").read_text(encoding="utf-8"))
             (job / "video.mp4").write_bytes(json.dumps(timeline["shots"], sort_keys=True).encode("utf-8"))
             (job / "shots.json").write_text(json.dumps(story_mod.shots_handoff(timeline)), encoding="utf-8")
-            (job / "render_report.json").write_text(json.dumps({"frames_total": 10, "frames_rendered": 10, "frames_per_second": 6, "shots_kept": 0}), encoding="utf-8")
+            (job / "render_report.json").write_text(json.dumps({"frames_total": 10, "frames_rendered": 10, "frames_per_second": 6, "shots_kept": len(self.older), "shots_kept_from_older_director": self.older}), encoding="utf-8")
         elif module == "pipeline.edit":
             (job / "final.mp4").write_bytes(b"final" + (job / "video.mp4").read_bytes())
             (job / "edit_report.json").write_text(json.dumps({"output_duration": 5.0, "caption_events": 9}), encoding="utf-8")
@@ -212,7 +213,7 @@ def test_a_pose_or_set_edit_reaches_only_the_shots_that_use_it(tmp_path):
 
     (job / "poses.json").write_text(json.dumps({"lean": {"joints": {}}}), encoding="utf-8")
     shots, renders = again()
-    assert shots == [] and len(renders) == 1 and "--force" not in renders[0]
+    assert shots == [] and len(renders) == 1 and "--force" not in renders[0] and "--reuse" in renders[0]
     (job / "poses.json").write_text(json.dumps({"lean": {"joints": {}}, "shrug": {"joints": {}}}), encoding="utf-8")
     assert again()[0] == ["s03,s05", "s03,s05"]
     (job / "sets").mkdir()
@@ -233,8 +234,12 @@ def test_a_pose_or_set_edit_reaches_only_the_shots_that_use_it(tmp_path):
     state["staged"] = {stage: {"shared": shared, "shots": marks} for stage in ("camera", "posture")}
     (job / "make.json").write_text(json.dumps(state), encoding="utf-8")
     (job / "poses.json").write_text(json.dumps({"lean": {"joints": {}}}), encoding="utf-8")
+    fake.older = ["s01", "s02"]
     assert again()[0] == ["every shot", "every shot"]
-    assert "--force" in again("--from", "render")[1][0]
+    assert "2 of them were rendered before the director's source last changed (--from render" in state_of(job)["stages"]["render"]["note"]
+    fake.older = []
+    render = again("--from", "render")[1][0]
+    assert "--force" in render and "--reuse" not in render and "director" not in state_of(job)["stages"]["render"]["note"]
 
 
 def test_to_stops_after_a_stage(tmp_path):
