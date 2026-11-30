@@ -87,6 +87,8 @@ The reply is `{"visible", "rules", "verdict": "uphold" or "overrule", "frames", 
 
 The calls go through the same budget as the judges: they count against the job's ceiling, and the run's entry in `quality/ledger.json` carries them under `second` with provider, model, calls, tokens, cost and the fails asked, upheld, overruled and unanswered. `--second-only` runs no judge and puts the report as it stands to the second opinion, which is how to add the pass to a video that was judged without it.
 
+Use `claude-haiku-5-5` as the second model beside Gemini judges. On the first video's third render, with every judge fail put to it (13 asks, about $0.02 each), it upheld all five fails a person had confirmed (a door opening with the boy's hands at his chest under both posture and motion, a forearm laid along a lever, legs set down in a wide V under both) and overruled three of the eight fails a reader had overruled by hand, each for the reader's own reason; it upheld the other five, among them one the reader had called weak and one where it saw the splayed legs under another judge's fail. `claude-sonnet-5-5` gave the same answers at three times the price, except that it also overruled a frozen-character fail the reader had overruled, and on an earlier wording of the question it let the lever through because the hand had arrived by the last frames. Answers near the line move between runs (the frozen-character fail went both ways on the cheaper model), so the pass is set to err towards upholding: a wrongly upheld fail costs a fixer one more look, a wrong overrule ships the defect.
+
 ## Holding a fail the judges passed
 
 The same file carries the fails the reader holds: defects seen in the frames that no judge reported.
