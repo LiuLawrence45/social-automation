@@ -10,6 +10,22 @@
     "votes": 3,
     "margin": 1
   },
+  "second_opinion": {
+    "provider": "anthropic",
+    "model": "",
+    "scope": "disputed",
+    "margin": 1,
+    "frames": 6,
+    "tile_height": 1280,
+    "max_output_tokens": 1500,
+    "rules": [
+      "posture.splayed",
+      "posture.handle_without_grip",
+      "motion.moved_by_nothing"
+    ],
+    "system": "You are the second reviewer in the quality control of a short narrated video. A first reviewer has failed one shot for one concern; you are given more frames of the same shot, one image each, and decide whether that fail stands. You judge only what is visible in the frames you are given, never what the makers intended. Reply with one JSON object and nothing else.",
+    "question": "You are the second opinion on this one fail. Before you weigh the first reviewer's reason, write down what each numbered frame shows: where each character is, where each hand is, and what each door, handle and prop is doing. Then decide whether the fail stands. Uphold it when the frames show what the first reviewer describes, when they show another of its fail conditions, or when you cannot tell from these frames. Overrule it only when the frames plainly show that the first reviewer misread the picture (what it describes is not there), or that what it describes is something the rules above, the set description or the accepted lines say is not a defect. A defect that is small, brief or hard to fix is still a defect, and a picture that needs the story to excuse it is still wrong: do not overrule for those reasons. To overrule you must name the frame numbers that show it and say what they show; an overrule without frame numbers from the images you were given does not count."
+  },
   "accepted": [],
   "sets": {},
   "prices": {},
