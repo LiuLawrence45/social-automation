@@ -277,6 +277,158 @@ def test_spend_ceiling_stops_paid_stages(tmp_path):
     assert "pipeline.quality" not in fake.modules()
 
 
+def scratch(job, clips=("s01", "s02")):
+    """What a real run leaves behind: scratch that cleanup may delete, and work it must keep."""
+    gone = ["preview/s01/s01_050.png", "preview_v2/sheet.jpg", "pv/r1/a.png", "pv_k3/b.png", "tmp/x.bmp", "judge/s01_r0/c.jpg", "judge/s01_r0.jpg", "judge/posture/s01/a.jpg",
+            "judge/video/sheet_01.jpg", "video.part.mp4", "posture.json.part", "render/all.h264"] + ["render/%s.%s" % (shot, kind) for shot in clips for kind in ("h264", "key")]
+    kept = ["voice_work/segments/0.wav", "voice_work/raw.wav", "sfx/abc.wav", "quality/sheets/s01.jpg", "logs/extra.log", "tools/patch.py", "sets/room.luau", "preview_notes.md", "judge/manual/s01_0.response.json",
+            "NOTES.md", "review/cmp.jpg"]
+    for name in gone + kept:
+        (job / name).parent.mkdir(parents=True, exist_ok=True)
+        (job / name).write_bytes(b"x" * 1000)
+    return gone, kept
+
+
+def test_final_cleans_the_scratch_of_a_finished_job_and_keeps_what_a_rerun_needs(tmp_path):
+    job = tmp_path / "job"
+    fake = Fake(job)
+    assert run(job, fake, "--story", str(good_sample(tmp_path) / "story.json"), "--to", "quality") == 0
+    gone, kept = scratch(job)
+    before = {path.name for path in job.iterdir()}
+    assert run(job, fake) == 0
+    assert [name for name in gone if (job / name).exists()] == [] and [name for name in kept if not (job / name).exists()] == []
+    assert before - {path.name for path in job.iterdir()} == {"preview", "preview_v2", "pv", "pv_k3", "tmp", "video.part.mp4", "posture.json.part"}
+    assert sorted(path.name for path in (job / "judge").iterdir()) == ["manual"]
+    assert (job / "render").is_dir() and list((job / "render").iterdir()) == []
+    state = state_of(job)
+    assert state["cleaned"]["freed_bytes"] == 16000 and not state["cleaned"]["render_clips_kept"] and "render/ (4 clips and keys)" in state["cleaned"]["removed"]
+    assert "cleaned 0.0 MB of scratch" in state["stages"]["final"]["note"] and "Cleaned at" in (job / "MAKE.md").read_text(encoding="utf-8")
+    for name in ("final.mp4", "video.mp4", "narration.wav", "bed.wav", "QUALITY.md", "MAKE.md", "quality.json", "judge.json", "posture.json", "shots.json", "timeline.json", "quality/ledger.json"):
+        assert (job / name).is_file(), name
+    done = len(fake.calls)
+    assert run(job, fake) == 0 and len(fake.calls) == done
+    assert run(job, fake, "--clean") == 0 and state_of(job)["cleaned"]["freed_bytes"] == 16000
+
+
+def test_cleanup_keeps_the_render_clips_while_a_shot_still_fails(tmp_path):
+    job = tmp_path / "job"
+    fake = Fake(job, failing={"s05": ["story"]})
+    assert run(job, fake, "--story", str(good_sample(tmp_path) / "story.json"), "--to", "quality") == 0
+    scratch(job)
+    assert run(job, fake, "--fix-rounds", "0") == 0
+    assert not (job / "preview").exists() and not (job / "render" / "all.h264").exists()
+    assert sorted(path.name for path in (job / "render").iterdir()) == ["s01.h264", "s01.key", "s02.h264", "s02.key"]
+    assert state_of(job)["cleaned"]["render_clips_kept"] and "kept for the next fix round" in (job / "MAKE.md").read_text(encoding="utf-8")
+
+
+def test_cleanup_never_runs_in_the_middle_of_a_job(tmp_path, capsys):
+    job = tmp_path / "job"
+    fake = Fake(job, failing={"s05": ["posture"]})
+    source = good_sample(tmp_path)
+    assert run(job, fake, "--story", str(source / "story.json"), "--to", "render") == 0
+    gone, _ = scratch(job)
+    assert all((job / name).exists() for name in gone)
+    assert run(job, fake) == 3 and state_of(job)["stages"]["fix"]["status"] == "needs_agent"
+    assert all((job / name).exists() for name in gone) and "cleaned" not in state_of(job)
+    assert run(job, fake, "--clean") == 1 and "stage fix is needs agent" in capsys.readouterr().out
+    assert all((job / name).exists() for name in gone)
+    fake.failing = {}
+    shotlist = json.loads((job / "shotlist.json").read_text(encoding="utf-8"))
+    shotlist["shots"][4]["cast"][0]["action"] = "hesitate"
+    (job / "shotlist.json").write_text(json.dumps(shotlist), encoding="utf-8")
+    assert run(job, fake) == 0 and not any((job / name).exists() for name in gone)
+    scratch(job)
+    state = state_of(job)
+    state["stages"]["render"]["status"] = "running"
+    (job / "make.json").write_text(json.dumps(state), encoding="utf-8")
+    assert run(job, fake, "--clean") == 1 and "stage render is running" in capsys.readouterr().out
+    state["stages"]["render"]["status"] = "done"
+    (job / "make.json").write_text(json.dumps(state), encoding="utf-8")
+    shotlist["shots"][2]["cast"][0]["action"] = "hesitate"
+    (job / "shotlist.json").write_text(json.dumps(shotlist), encoding="utf-8")
+    assert run(job, fake, "--clean") == 1 and "has changed since its last run" in capsys.readouterr().out
+    assert all((job / name).exists() for name in gone)
+
+
+def test_a_stage_is_recorded_as_running_while_it_runs(tmp_path):
+    job = tmp_path / "job"
+    seen = []
+
+    class Watching(Fake):
+        def __call__(self, command, cwd, env, log):
+            if command[2] == "pipeline.render":
+                seen.append(state_of(job)["stages"]["render"]["status"])
+            return Fake.__call__(self, command, cwd, env, log)
+
+    assert run(job, Watching(job), "--story", str(good_sample(tmp_path) / "story.json")) == 0
+    assert seen == ["running"] and state_of(job)["stages"]["render"]["status"] == "done"
+
+
+def test_cleanup_never_leaves_the_job_folder(tmp_path, capsys):
+    job, other = tmp_path / "job", tmp_path / "other"
+    fake = Fake(job)
+    assert run(job, fake, "--story", str(good_sample(tmp_path) / "story.json"), "--to", "quality") == 0
+    for name in ("preview/a.png", "tmp/b.png", "render/s01.h264", "video.part.mp4"):
+        (other / name).parent.mkdir(parents=True, exist_ok=True)
+        (other / name).write_bytes(b"theirs")
+    (tmp_path / "preview").mkdir()
+    (tmp_path / "preview" / "outside.png").write_bytes(b"outside")
+    (job / "preview_theirs").symlink_to(other / "preview", target_is_directory=True)
+    (job / "tmp").symlink_to(other / "tmp", target_is_directory=True)
+    (job / "pv").mkdir()
+    (job / "pv" / "link").symlink_to(other / "render", target_is_directory=True)
+    (job / "render").symlink_to(other / "render", target_is_directory=True)
+    assert run(job, fake) == 0
+    assert not (job / "pv").exists() and (job / "preview_theirs").is_symlink() and (job / "tmp").is_symlink()
+    assert sorted(str(path.relative_to(other)) for path in other.rglob("*") if path.is_file()) == ["preview/a.png", "render/s01.h264", "tmp/b.png", "video.part.mp4"]
+    assert (tmp_path / "preview" / "outside.png").is_file()
+    assert run(tmp_path, fake, "--clean") == 1 and run(other, fake, "--clean") == 1
+    assert "is not run" in capsys.readouterr().out and (other / "preview" / "a.png").is_file() and (tmp_path / "preview" / "outside.png").is_file()
+
+
+def test_cleanup_waits_for_a_copy_that_reads_back_identical(tmp_path, capsys):
+    job, drive = tmp_path / "job", tmp_path / "drive" / "renders"
+    fake = Fake(job)
+    assert run(job, fake, "--story", str(good_sample(tmp_path) / "story.json"), "--to", "quality") == 0
+    gone, _ = scratch(job)
+    (tmp_path / "blocked").write_text("a file where the folder should be", encoding="utf-8")
+    assert run(job, fake, "--copy-to", str(tmp_path / "blocked" / "renders")) == 1
+    assert state_of(job)["stages"]["final"]["status"] == "failed" and "nothing was cleaned" in state_of(job)["stages"]["final"]["note"]
+    assert all((job / name).exists() for name in gone)
+    assert run(job, fake, "--copy-to", str(drive)) == 0
+    assert not any((job / name).exists() for name in gone)
+    for name in ("final.mp4", "QUALITY.md", "MAKE.md"):
+        assert (drive / name).read_bytes() == (job / name).read_bytes(), name
+    table = (job / "MAKE.md").read_text(encoding="utf-8")
+    assert "| final | done |" in table and "read back identical" in table and state_of(job)["delivered"]["to"] == str(drive)
+    scratch(job)
+    (drive / "final.mp4").write_bytes(b"cut short")
+    assert run(job, fake, "--clean", "--copy-to", str(drive)) == 1 and "is missing or differs" in capsys.readouterr().out
+    assert all((job / name).exists() for name in gone)
+    shutil.copyfile(str(job / "final.mp4"), str(drive / "final.mp4"))
+    assert run(job, fake, "--clean", "--dry-run", "--copy-to", str(drive)) == 0 and "would free" in capsys.readouterr().out
+    assert all((job / name).exists() for name in gone)
+    assert run(job, fake, "--clean", "--copy-to", str(drive)) == 0 and not any((job / name).exists() for name in gone)
+
+
+def test_cleanup_can_be_turned_off_and_skips_a_job_without_a_quality_report(tmp_path):
+    source = good_sample(tmp_path)
+    job = tmp_path / "offline"
+    fake = Fake(job)
+    assert run(job, fake, "--story", str(source / "story.json"), "--offline", "--to", "edit") == 0
+    gone, _ = scratch(job)
+    assert run(job, fake, "--offline") == 0
+    assert all((job / name).exists() for name in gone) and "nothing cleaned: QUALITY.md is not in the job" in state_of(job)["stages"]["final"]["note"]
+    story = json.loads((source / "story.json").read_text(encoding="utf-8"))
+    story["make"] = {"clean": False}
+    (source / "story.json").write_text(json.dumps(story), encoding="utf-8")
+    kept = tmp_path / "kept"
+    fake2 = Fake(kept)
+    assert run(kept, fake2, "--story", str(source / "story.json"), "--to", "quality") == 0
+    gone, _ = scratch(kept)
+    assert run(kept, fake2) == 0 and all((kept / name).exists() for name in gone) and "cleaned" not in state_of(kept)
+
+
 def test_missing_key_is_named_and_offline_needs_none(tmp_path, monkeypatch):
     job = tmp_path / "job"
     fake = Fake(job)

@@ -41,6 +41,8 @@ Run the same line again after every stop (--story and --narrator are remembered;
 | no keys at all (say voice, synthetic sound, geometry-only cameras, no judges) | --offline |
 | a story text or a writer record instead of a finished story.json | --writer DIR, or MAKE_WRITER set (run.sh sets it to O/SOCI-7/repo) |
 | close the fix loop with fails you accept | --accept s05,s07 --reason "why"  (or --accept all) |
+| the finished video copied somewhere (a drive folder) | --copy-to DIR, or "copy_to" under "make" in story.json |
+| a finished job's scratch deleted now | --clean (with --dry-run it only lists what would go) |
 
 --story takes a story.json that already has lines (it is copied; shotlist.json, sound.json, poses.json and sets/
 beside it are copied too when the job has none), or a story text or record, which the script writer turns into
@@ -68,9 +70,20 @@ A stage is skipped when it finished and nothing it reads has changed since, so a
 | edit | code | pipeline.edit: voice, sound bed and captions | final.mp4, edit_report.json | you watched final.mp4 once |
 | quality | code | pipeline.quality: eight judges per shot and one for the whole video | quality.json, QUALITY.md, quality/sheets/ | the summary line: pass, fail, incomplete |
 | fix | AGENT | you decide a fix for every failing shot (section 5.3); the changed shots go round again | REQUEST-fix-N.md | no shot fails, or the rest are accepted with a reason |
-| final | code | the run table | MAKE.md | final.mp4, QUALITY.md and MAKE.md exist |
+| final | code | the run table; the copy when one is asked for; then cleanup | MAKE.md | final.mp4, QUALITY.md and MAKE.md exist; MAKE.md says what was copied and cleaned |
 
 State is JOB/make.json (per stage: status, inputs, outputs, seconds, spend). MAKE.md is the same as a table.
+
+**Cleanup.** The final stage deletes the job's scratch, because previews filled the disk once: the folders preview,
+preview_*, preview-*, pv, pv_* and tmp, the camera and posture stills under judge/, half-written files, and, when no
+shot is left to fix, the per-shot clips in render/ (video.mp4 holds them joined; changing one shot later renders every
+shot again). It keeps final.mp4, video.mp4, narration.wav, bed.wav, every json and md, sets/, logs/, tools/, quality/,
+judge/manual/ and the paid caches voice_work/ and sfx/. So put scratch you can lose in JOB/tmp or a preview folder,
+and anything you want kept under another name. It runs only when every stage has finished and final.mp4, QUALITY.md
+and MAKE.md exist; with --copy-to it first copies those three and reads final.mp4 and QUALITY.md back, and a copy
+that is missing or differs fails the stage with nothing deleted. It never runs while a stage is running or waiting
+for an agent, deletes only inside JOB, and does not follow links. "clean": false under "make" in story.json turns
+it off. An --offline job has no QUALITY.md and is never cleaned.
 
 ## 4. When it stops
 

@@ -2,7 +2,9 @@
 
   python -m pipeline.make --story FILE --out JOB [--narrator ID] [--from STAGE] [--to STAGE] [--budget USD]
                           [--dry-run] [--offline] [--writer DIR] [--fix-rounds N] [--accept all|a,b --reason TEXT]
+                          [--copy-to DIR]
   python -m pipeline.make --out JOB --status
+  python -m pipeline.make --out JOB --clean [--dry-run]
 
 Stages, in order (code unless marked AGENT):
   script    story.json in the job: copied when FILE is already a story.json, written by pipeline.writer (called from its
@@ -21,7 +23,19 @@ Stages, in order (code unless marked AGENT):
   fix       AGENT decides a fix for each failing shot: REQUEST-fix-<round>.md; rerun after editing and the changed
             shots go through shots, checks, camera, posture, render, edit and quality again. Ends when no shot fails,
             the fix rounds run out, the spend ceiling is reached or the remaining fails are accepted (--accept)
-  final     final.mp4 and QUALITY.md are in place; MAKE.md is the run's table of stages, time and spend
+  final     final.mp4 and QUALITY.md are in place; MAKE.md is the run's table of stages, time and spend. With --copy-to
+            (or story.json make.copy_to) the three are copied there and read back; then the job's scratch is deleted
+
+Cleanup. The disk filled once with previews, so the final stage deletes what a finished job can make again for
+nothing but Studio time: preview folders (preview*, pv*), tmp/, the camera and posture stills under judge/ and
+half-written files; and, when no shot is left to fix, the per-shot clips in render/, which video.mp4 already holds
+joined (a later change to one shot then renders every shot again). Kept: final.mp4, video.mp4, narration.wav, bed.wav,
+every json and md, sets/, logs/, quality/ (the sheets the judges saw and the ledger), judge/manual/ (answers an agent
+wrote), and the paid caches voice_work/ and sfx/. It runs only when every stage has finished, final.mp4,
+QUALITY.md and MAKE.md exist and a copy that was asked for has been read back identical; it deletes only those names,
+only inside this job's folder, and never follows a link. --clean does the same later on a finished job and refuses
+while a stage is running, needs an agent, or a file the job reads has changed since its last run. story.json
+make.clean false turns it off.
 
 A stage is skipped when it is done and what it reads has not changed; --from runs that stage and every later
 one again; --to stops after a stage. State is <job>/make.json: per stage its status, the hashes of its inputs,
@@ -67,13 +81,18 @@ DEFAULTS = {
     "quality": {"accepted": ["The cast mixes detailed avatar styles on purpose (cartoon, semi-realistic, anime, faceted): each lead keeps its own style, "
                              "and that mix is not a consistency or style defect. A default blocky classic avatar beside detailed ones is still a defect."]},
 }
-SETTINGS = {"ceiling_usd": 8.0, "fix_rounds": 3, "camera_ceiling_usd": 2.0, "writer_ceiling_usd": 0.5, "writer_seconds": None,
+SETTINGS = {"ceiling_usd": 8.0, "fix_rounds": 3, "camera_ceiling_usd": 2.0, "writer_ceiling_usd": 0.5, "writer_seconds": None, "clean": True, "copy_to": None,
             "quality": {"provider": "gemini", "model": "gemini-3.8-flash"},
             "prices": {"elevenlabs_usd_per_1k_credits": 0.30}}
 MUSIC = {"scary": "Slow, uneasy horror film underscore for a short story told at night: a low sustained drone, sparse detuned notes far apart, "
                   "tension that builds toward the end and stops dead on the final note.",
          "default": "Light, curious underscore for a short story: soft plucked notes over a warm pad, unhurried, a small lift at the end."}
 KEYS = {"elevenlabs": "ELEVENLABS_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY"}
+DELIVERED = ("final.mp4", "QUALITY.md", "MAKE.md")
+# What cleanup may delete, as names inside the job folder; nothing else is ever removed.
+SCRATCH_FOLDERS = ("preview", "preview_*", "preview-*", "pv", "pv_*", "tmp", "judge/video", "judge/posture", "judge/*_r[0-9]*")
+SCRATCH_FILES = ("*.part.mp4", "*.json.part", "render/all.h264", "judge/*_r[0-9]*.jpg")
+RENDER_CLIPS = ("render/*.h264", "render/*.key")
 Runner = Callable[[List[str], Path, Dict[str, str], Path], int]
 
 
@@ -139,6 +158,21 @@ def digest(job: Path, spec: str) -> Optional[str]:
         for block in iter(lambda: handle.read(1 << 20), b""):
             found.update(block)
     return found.hexdigest()[:16]
+
+
+def sha256(path: Path) -> str:
+    found = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            found.update(block)
+    return found.hexdigest()
+
+
+def size_of(path: Path) -> int:
+    """Bytes under a file or folder, links not followed."""
+    if path.is_symlink() or path.is_file():
+        return path.lstat().st_size
+    return sum(item.lstat().st_size for item in path.rglob("*") if item.is_symlink() or item.is_file())
 
 
 def ledger_total(job: Path) -> float:
@@ -229,6 +263,8 @@ class Make:
             merged["ceiling_usd"] = float(self.options["budget"])
         if self.options.get("fix_rounds") is not None:
             merged["fix_rounds"] = int(self.options["fix_rounds"])
+        if self.options.get("copy_to"):
+            merged["copy_to"] = self.options["copy_to"]
         return merged
 
     def story(self) -> Dict[str, Any]:
@@ -311,6 +347,8 @@ class Make:
             found["narrator"] = self.options.get("narrator")
         if stage in ("voice", "sound", "camera", "quality"):
             found["offline"] = "1" if self.options.get("offline") else None
+        if stage == "final" and (self.job / "story.json").is_file() and self.settings().get("copy_to"):
+            found["copy_to"] = str(self.settings()["copy_to"])
         return found
 
     def director(self) -> Optional[str]:
@@ -377,6 +415,7 @@ class Make:
         started = time.time()
         before = ledger_total(self.job)
         record.update(status="running", started=time.strftime("%Y-%m-%dT%H:%M:%S"), note=None, request=None)
+        write_json(self.state_path, self.state)
         self.forced = forced
         try:
             note = getattr(self, "stage_" + stage)() or ""
@@ -398,6 +437,8 @@ class Make:
         write_json(self.state_path, self.state)
         if stage == "final" and status == "done":
             (self.job / "MAKE.md").write_text(self.report(), encoding="utf-8")
+            if self.state.get("delivered"):
+                shutil.copyfile(str(self.job / "MAKE.md"), str(Path(self.state["delivered"]["to"]) / "MAKE.md"))
         self.say("%-8s %s in %.1f s%s%s" % (stage, status.replace("_", " "), seconds, ", $%.4f" % spent if spent else "", ": " + note.splitlines()[0] if note else ""))
         if status == "needs_agent":
             self.say("stopped for an agent: %s" % record["request"])
@@ -752,8 +793,113 @@ class Make:
             raise Failed("final.mp4 is missing; run from --from edit")
         (self.job / "MAKE.md").write_text(self.report(), encoding="utf-8")
         failing = self.failing()
-        return "final.mp4, %s, MAKE.md%s" % ("QUALITY.md" if (self.job / "QUALITY.md").is_file() else "no quality report",
+        note = "final.mp4, %s, MAKE.md%s" % ("QUALITY.md" if (self.job / "QUALITY.md").is_file() else "no quality report",
                                              "; %d shots still fail a judge" % len(failing) if failing else "")
+        sent = self.deliver()
+        if sent:
+            note += "; copied to %s and read back identical" % sent
+        if self.settings().get("clean", True):
+            done = self.clean()
+            if done.get("refused"):
+                note += "; nothing cleaned: %s" % done["refused"]
+            elif done["removed"]:
+                note += "; cleaned %.1f MB of scratch" % (done["freed_bytes"] / 1e6)
+        return note
+
+    def deliver(self) -> Optional[str]:
+        """Copy final.mp4, QUALITY.md and MAKE.md to the folder the job asks for and read each copy back."""
+        target = self.settings().get("copy_to")
+        self.state.pop("delivered", None)
+        if not target:
+            return None
+        folder = Path(str(target)).expanduser()
+        missing = [name for name in DELIVERED if not (self.job / name).is_file()]
+        if missing:
+            raise Failed("nothing was copied to %s: %s is missing in the job" % (folder, ", ".join(missing)))
+        files = {}
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in DELIVERED:
+                partial = folder / (name + ".part")
+                shutil.copyfile(str(self.job / name), str(partial))
+                partial.replace(folder / name)
+                files[name] = sha256(folder / name)
+        except OSError as exc:
+            raise Failed("the copy to %s failed (%s); nothing was cleaned" % (folder, exc))
+        wrong = [name for name in ("final.mp4", "QUALITY.md") if files[name] != sha256(self.job / name)]
+        if wrong:
+            raise Failed("the copy in %s differs from the job's %s; nothing was cleaned" % (folder, ", ".join(wrong)))
+        self.state["delivered"] = {"to": str(folder), "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "sha256": {name: files[name] for name in ("final.mp4", "QUALITY.md")}}
+        return str(folder)
+
+    def open_fails(self) -> List[str]:
+        accepted = set((self.state.get("fix") or {}).get("accepted") or [])
+        return sorted(shot_id for shot_id in self.failing() if "all" not in accepted and shot_id not in accepted)
+
+    def clean(self, later: bool = False, dry: bool = False) -> Dict[str, Any]:
+        """Delete the scratch of a finished job (see Cleanup in the module text) and say what went.
+
+        later is the --clean call on a job that finished earlier: the final stage must be done too, and no file the
+        job reads may have changed since, which is how an agent in the middle of a fix round shows.
+        """
+        job = self.job
+        stages = self.state.get("stages") or {}
+        refused = None
+        for stage in STAGES if later else STAGES[:-1]:
+            record = stages.get(stage) or {}
+            if record.get("status") not in ("done", "skipped"):
+                refused = "stage %s is %s" % (stage, str(record.get("status") or "not run").replace("_", " "))
+                break
+            if later and {key: value for key, value in (record.get("inputs") or {}).items() if key != "director"} != {
+                    key: value for key, value in self.hashes(stage).items() if key != "director"}:
+                refused = "what stage %s reads has changed since its last run; run pipeline.make first" % stage
+                break
+        missing = [name for name in ("make.json", "story.json", "final.mp4", "QUALITY.md", "MAKE.md") if not (job / name).is_file()]
+        if not refused and missing:
+            refused = "%s is not in the job" % ", ".join(missing)
+        wanted = self.settings().get("copy_to") if (job / "story.json").is_file() else None
+        sent = self.state.get("delivered") or {}
+        if not refused and wanted:
+            folder = Path(str(wanted)).expanduser()
+            if sent.get("to") != str(folder) or any(not (folder / name).is_file() or sha256(folder / name) != sha256(job / name) for name in ("final.mp4", "QUALITY.md")):
+                refused = "the copy in %s is missing or differs from the job's files" % folder
+        if refused:
+            return {"refused": refused, "removed": [], "freed_bytes": 0}
+        open_ids = self.open_fails()
+        removed, freed = [], 0
+        for pattern in SCRATCH_FOLDERS + SCRATCH_FILES + (RENDER_CLIPS if not open_ids else ()):
+            for path in sorted(job.glob(pattern)):
+                if path.is_symlink() or job not in path.resolve().parents or path.is_dir() != (pattern in SCRATCH_FOLDERS):
+                    continue
+                size = size_of(path)
+                if not dry:
+                    if path.is_dir():
+                        shutil.rmtree(str(path))
+                    else:
+                        path.unlink()
+                removed.append(str(path.relative_to(job)))
+                freed += size
+        clips = [name for name in removed if name.startswith("render/") and name != "render/all.h264"]
+        listed = [name for name in removed if name not in clips] + (["render/ (%d clips and keys)" % len(clips)] if clips else [])
+        result = {"removed": listed, "freed_bytes": freed, "render_clips_kept": bool(open_ids), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if not dry and removed:
+            earlier = self.state.get("cleaned") or {}
+            self.state["cleaned"] = dict(result, freed_bytes_total=int(earlier.get("freed_bytes_total", 0)) + freed)
+        return result
+
+    def clean_command(self) -> int:
+        dry = bool(self.options.get("dry_run"))
+        done = self.clean(later=True, dry=dry)
+        if done.get("refused"):
+            self.say("nothing cleaned in %s: %s" % (self.job, done["refused"]))
+            return 1
+        self.say("%s %.1f MB in %s: %s" % ("would free" if dry else "freed", done["freed_bytes"] / 1e6, self.job, ", ".join(done["removed"]) or "nothing to remove"))
+        if done["render_clips_kept"]:
+            self.say("the clips in render/ are kept: %d shots still fail and the next fix round reuses them" % len(self.open_fails()))
+        if not dry and done["removed"]:
+            write_json(self.state_path, self.state)
+            (self.job / "MAKE.md").write_text(self.report(), encoding="utf-8")
+        return 0
 
     def report(self) -> str:
         lines = ["# %s: run report" % self.job.name, "",
@@ -766,6 +912,12 @@ class Make:
         total_seconds = sum(float((self.state["stages"].get(stage) or {}).get("seconds_total", 0.0)) for stage in STAGES)
         lines += ["", "Total: %.0f s of machine time in stages, $%.4f of the $%.2f ceiling (ledger: quality/ledger.json). Time an agent spent between stops is not in this table."
                   % (total_seconds, ledger_total(self.job), float(self.settings()["ceiling_usd"])), ""]
+        sent, cleaned = self.state.get("delivered"), self.state.get("cleaned")
+        if sent:
+            lines += ["Copied to %s at %s; final.mp4 and QUALITY.md were read back identical." % (sent["to"], sent["at"]), ""]
+        if cleaned:
+            lines += ["Cleaned at %s: %.1f MB of scratch removed (%s).%s" % (cleaned["at"], cleaned["freed_bytes"] / 1e6, ", ".join(cleaned["removed"]),
+                      " The clips in render/ are kept for the next fix round." if cleaned.get("render_clips_kept") else ""), ""]
         return "\n".join(lines)
 
     def dry_run(self) -> int:
@@ -788,7 +940,7 @@ class Make:
                 "edit": "python -m pipeline.edit --job JOB --music JOB/bed.wav  (FFmpeg with libass)",
                 "quality": "skipped (--offline)" if self.options.get("offline") else "python -m pipeline.quality --job JOB --provider gemini --model gemini-3.8-flash  (vision key)",
                 "fix": "failing shots are a STOP for an agent (REQUEST-fix-N.md) until none fail, the rounds or the ceiling run out, or they are accepted",
-                "final": "final.mp4, QUALITY.md, MAKE.md",
+                "final": "final.mp4, QUALITY.md, MAKE.md; then delete the job's scratch (previews, tmp/, judge stills, render clips when nothing is left to fix)",
             }[stage]
             self.say("%-8s %-4s %-58s %s" % (stage, "run" if row["run"] else "skip", row["why"], what if row["run"] else ""))
         self.say("spend so far $%.4f" % ledger_total(self.job))
@@ -841,13 +993,18 @@ def main(argv: Optional[List[str]] = None, runner: Optional[Runner] = None) -> i
     parser.add_argument("--reason", help="why they are accepted")
     parser.add_argument("--holder", help="name shown to others waiting for Studio (default make:<job>)")
     parser.add_argument("--status", action="store_true", help="print the recorded stage table and stop")
+    parser.add_argument("--copy-to", help="folder to copy final.mp4, QUALITY.md and MAKE.md to at the end; cleanup waits for the copy to read back identical")
+    parser.add_argument("--clean", action="store_true", help="delete a finished job's scratch now and stop; with --dry-run only list it")
     args = parser.parse_args(argv)
     options = {"story": args.story, "narrator": args.narrator, "from": args.from_stage, "to": args.to_stage, "budget": args.budget, "dry_run": args.dry_run,
                "offline": args.offline, "writer": args.writer, "seconds": args.seconds, "fix_rounds": args.fix_rounds,
-               "accept": [piece.strip() for piece in args.accept.split(",") if piece.strip()] if args.accept else None, "reason": args.reason, "holder": args.holder}
+               "accept": [piece.strip() for piece in args.accept.split(",") if piece.strip()] if args.accept else None, "reason": args.reason, "holder": args.holder,
+               "copy_to": args.copy_to}
     maker = Make(args.out, options, runner)
     if args.status:
         return maker.status()
+    if args.clean:
+        return maker.clean_command()
     if args.dry_run:
         return maker.dry_run()
     return maker.run()
