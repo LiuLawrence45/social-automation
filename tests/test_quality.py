@@ -378,19 +378,35 @@ def test_a_shot_rendered_again_sets_its_verdicts_aside(job, monkeypatch):
     assert log == [] and doc["video_judge"]["status"] == "pass"
 
 
-def test_a_changed_run_judges_the_whole_video_again_when_the_shot_list_changed(job, monkeypatch):
+def test_a_changed_shot_list_sets_aside_the_whole_video_and_the_continuity_of_the_shot_after(job, monkeypatch):
+    full = json.loads((job / "shots.json").read_text())
+
+    def cut(*ids):
+        (job / "shots.json").write_text(json.dumps(dict(full, shots=[s for s in full["shots"] if s["id"] in ids])))
+
+    def again():
+        log = []
+        monkeypatch.setattr(vision, "ask", fake_ask(log=log))
+        doc = quality.run_quality(job, changed=True)
+        assert doc["summary"]["stale"] == {} and doc["video_judge"]["status"] == "pass" and list(doc["video_judge"]["render"]) == [s["id"] for s in doc["shots"]]
+        return sorted(entry for entry in log if entry[1] != "video"), len([entry for entry in log if entry[1] == "video"])
+
+    cut("s01", "s02", "s04")
     monkeypatch.setattr(vision, "ask", fake_ask())
     assert quality.run_quality(job)["video_judge"]["status"] == "pass"
-    cut = json.loads((job / "shots.json").read_text())
-    cut["shots"][1]["id"], cut["shots"][2]["id"] = cut["shots"][2]["id"], cut["shots"][1]["id"]
-    (job / "shots.json").write_text(json.dumps(cut))
+    cut("s01", "s02", "s03", "s04")
     doc = quality.run_quality(job, report_only=True)
-    assert doc["video_judge"]["status"] == "stale" and doc["summary"]["stale"] == {}
-    log = []
-    monkeypatch.setattr(vision, "ask", fake_ask(log=log))
-    doc = quality.run_quality(job, changed=True)
-    assert [key for _, key in log] == ["video"] * 3 and doc["video_judge"]["status"] == "pass"
-    assert list(doc["video_judge"]["render"]) == ["s01", "s03", "s02", "s04"]
+    assert doc["video_judge"]["status"] == "stale" and doc["summary"]["stale"] == {"s04": ["continuity"]}
+    assert again() == (sorted([("s03", key) for key in quality.SHOT_JUDGES] + [("s04", "continuity")]), 3)
+    assert again() == ([], 0)
+    cut("s02", "s03", "s04")
+    assert again() == ([("s03", "continuity")], 3)
+    assert by_id(quality.run_quality(job, report_only=True))["s02"]["judges"]["continuity"]["reason"] == "first shot, nothing to compare with"
+    cut("s02", "s03")
+    assert again() == ([], 3)
+    full["shots"][1]["id"], full["shots"][2]["id"] = "s03", "s02"
+    cut("s02", "s03")
+    assert again() == ([("s02", "continuity")], 3)
 
 
 def test_measured_darkness_fails_lighting_whatever_the_model_says(job, monkeypatch):

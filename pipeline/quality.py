@@ -337,19 +337,35 @@ def current_renders(videos: Dict[str, Path], shots: Sequence[Dict[str, Any]],
     return renders, decoded
 
 
-def set_aside(doc: Dict[str, Any], current: Dict[str, Dict[str, bytes]], kinds: Dict[str, str]) -> None:
-    """Mark as stale every verdict given on frames that have since been rendered again, and the whole-video verdict
-    when the shot list changed; a stale verdict no longer counts."""
+def neighbours(index: int, shots: Sequence[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """The shot before and the last earlier shot in the same set: what a judge that reads neighbours sees beside the shot."""
+    earlier = [s for s in shots[:max(0, index - 1)] if s["set"] == shots[index]["set"]]
+    return (shots[index - 1] if index > 0 else None), (earlier[-1] if earlier else None)
+
+
+def set_aside(doc: Dict[str, Any], current: Dict[str, Dict[str, bytes]], specs: Dict[str, Dict[str, Any]],
+              shots: Sequence[Dict[str, Any]]) -> None:
+    """Mark as stale every verdict given on frames that have since been rendered again, every verdict whose sheet would
+    now show other neighbours (a shot inserted or removed before it), and the whole-video verdict when the shot list
+    changed; a stale verdict no longer counts."""
     registry = doc.get("renders") or {}
-    records = [(kinds.get(key, "clean"), record) for shot in doc.get("shots") or [] for key, record in shot["judges"].items()]
+    place = {shot["id"]: index for index, shot in enumerate(shots)}
+    records: List[Tuple[str, Dict[str, Any], Optional[List[str]]]] = []
+    for shot in doc.get("shots") or []:
+        for key, record in shot["judges"].items():
+            spec = specs.get(key) or {}
+            sheet = None
+            if spec.get("neighbours") and shot["id"] in place:
+                sheet = sorted({shot["id"]} | {s["id"] for s in neighbours(place[shot["id"]], shots) if s})
+            records.append((str(spec.get("video", "clean")), record, sheet))
     if isinstance(doc.get("video_judge"), dict):
-        records.append(("clean", doc["video_judge"]))
-    for kind, record in records:
+        records.append(("clean", doc["video_judge"], None))
+    for kind, record, sheet in records:
         now = current.get(kind) or {}
         marks = record.get("render") or {}
         changed = any(shot_id in now and mark in registry and not same_render(bytes.fromhex(registry[mark]), now[shot_id])
                       for shot_id, mark in marks.items())
-        if record is doc.get("video_judge") and marks and now and list(marks) != list(now):
+        if marks and now and (list(marks) != list(now) if record is doc.get("video_judge") else sheet is not None and sorted(marks) != sheet):
             changed = True
         if changed and record.get("status") != "stale":
             record.update(judged=record.get("status"), status="stale")
@@ -372,11 +388,11 @@ def plan_sheet(spec: Dict[str, Any], index: int, shots: Sequence[Dict[str, Any]]
     count = int(spec.get("frames", 3))
     tiles = [tile(shot, frame) for frame in frame_numbers(shot, fps, count)]
     if spec.get("neighbours"):
-        if index > 0:
-            tiles.insert(0, tile(shots[index - 1], middle(shots[index - 1]), "PREV"))
-        earlier = [s for s in shots[:max(0, index - 1)] if s["set"] == shot["set"]]
+        before, earlier = neighbours(index, shots)
+        if before:
+            tiles.insert(0, tile(before, middle(before), "PREV"))
         if earlier:
-            tiles.append(tile(earlier[-1], middle(earlier[-1]), "EARLIER"))
+            tiles.append(tile(earlier, middle(earlier), "EARLIER"))
     height = int(spec.get("tile_height", 640))
     name = "%s_%s%d_%d%s.jpg" % (shot["id"], kind[:3], count, height, "n" if spec.get("neighbours") else "")
     return {"name": name, "tiles": tiles, "height": height, "columns": int(spec.get("columns") or len(tiles))}
@@ -1292,7 +1308,8 @@ def run_quality(job: Path, video: Optional[Path] = None, final: Optional[Path] =
             existing["geometry_stale"] = merge_geometry({s["id"]: s for s in existing["shots"] if shots is None or s["id"] in shots},
                                                         geometry, geometry_source)
         if (job / "shots.json").is_file():
-            set_aside(existing, current_renders(videos, load_shots(job)[1], load_shots(job)[0])[0], kinds)
+            listed_meta, listed = load_shots(job)
+            set_aside(existing, current_renders(videos, listed, listed_meta)[0], settings["judges"], listed)
         finish(job, existing, out, human, baseline, against)
         return existing
     if settings["provider"] != "manual" and not settings["model"]:
@@ -1322,7 +1339,7 @@ def run_quality(job: Path, video: Optional[Path] = None, final: Optional[Path] =
     if not videos["clean"].is_file():
         raise QualityError("missing %s" % videos["clean"])
     current, decoded = current_renders(videos, all_shots, meta)
-    set_aside(existing, current, kinds)
+    set_aside(existing, current, settings["judges"], all_shots)
     stamps = {kind: "%s@%d" % (path.name, int(path.stat().st_mtime)) if path.is_file() else "" for kind, path in videos.items()}
     selected = set(shots) if shots is not None else set(known)
     work: List[Tuple[int, str]] = []
