@@ -4,6 +4,7 @@ Usage:
   python -m pipeline.quality --job <folder> [--video FILE] [--final FILE] [--shots a,b,c] [--judges x,y]
       [--provider P] [--model M] [--ceiling USD] [--workers N] [--set judge.key=value] [--out FILE]
       [--posture FILE] [--human FILE] [--baseline FILE] [--compare FILE] [--report-only] [--changed] [--confirm]
+      [--second-provider P] [--second-model M] [--second-only]
 
 One judge per concern (posture, expression, clipping, framing, lighting, story, continuity, motion) scores every shot on
 labelled sheets of frames cut from the rendered video, and one more judges the video as a whole. Rubrics,
@@ -17,7 +18,9 @@ the frames and overruled in writing (<job>/quality/overrules.json, with frame nu
 the report prints every overrule beside the judge's reason. Every verdict keeps a
 fingerprint of the frames it was given on: when a shot is rendered again its verdicts are set aside as stale,
 and --changed judges exactly those again. A fail that is close to the threshold, or the only fail on its shot, is asked
-again and settled by the majority of three votes; a fail backed by geometry or by measurement is not. The stage writes
+again and settled by the majority of three votes; a fail backed by geometry or by measurement is not. A fail that is
+still disputed after the votes is put once to a second opinion: another model, on more frames of the shot, which either
+upholds it or overrules it in writing with frame numbers; the stage writes that overrule into overrules.json itself. The stage writes
 <job>/quality.json, <job>/QUALITY.md and the sheets every judge saw under <job>/quality/sheets/.
 """
 from __future__ import annotations
@@ -55,6 +58,7 @@ LIT_LEVEL = 40
 STILL_CHANGE = 0.05
 RENDER_FRAMES = 5
 RENDER_TOLERANCE = 2
+SECOND_MARK = "second opinion"
 GLYPHS = {"A": "EHHVHHH", "B": "UHHUHHU", "C": "EHGGGHE", "D": "UHHHHHU", "E": "VGGUGGV", "F": "VGGUGGG", "G": "EHGNHHF",
           "H": "HHHVHHH", "I": "E44444E", "J": "72222IC", "K": "HIKOKIH", "L": "GGGGGGV", "M": "HRLLHHH", "N": "HPLJHHH",
           "O": "EHHHHHE", "P": "UHHUGGG", "Q": "EHHHLID", "R": "UHHUKIH", "S": "FGGE11U", "T": "V444444", "U": "HHHHHHE",
@@ -379,11 +383,12 @@ def describe_tiles(tiles: Sequence[Dict[str, Any]]) -> str:
     return ", ".join("%s%s" % (t["label"], notes.get(t["role"], "")) for t in tiles)
 
 
-def build_prompt(key: str, spec: Dict[str, Any], settings: Dict[str, Any], story: Dict[str, Any], index: int,
-                 shots: Sequence[Dict[str, Any]], plan: Dict[str, Any], measured: Optional[Dict[str, Any]]) -> str:
+def shot_lines(settings: Dict[str, Any], story: Dict[str, Any], index: int, shots: Sequence[Dict[str, Any]],
+               tiles: Sequence[Dict[str, Any]], script: bool) -> List[str]:
+    """What a reviewer is told about a shot before the picture: the story, the script, the set and the words around it."""
     shot = shots[index]
     lines = [settings["format"], "Story: %s%s." % (story.get("title") or "untitled", ", " + str(story["genre"]) if story.get("genre") else "")]
-    if spec.get("script"):
+    if script:
         lines += ["Whole script, for context only:", script_text(story, shots), ""]
     lines.append("Shot %s (%d of %d), %.1f seconds, set \"%s\"." % (shot["id"], index + 1, len(shots), shot["end"] - shot["start"], shot["set"]))
     if (settings.get("sets") or {}).get(shot["set"]):
@@ -393,9 +398,15 @@ def build_prompt(key: str, spec: Dict[str, Any], settings: Dict[str, Any], story
         lines.append("Shot before (%s, set \"%s\"): %s" % (shots[index - 1]["id"], shots[index - 1]["set"], shots[index - 1]["line"] or "silent"))
     if index + 1 < len(shots):
         lines.append("Shot after (%s, set \"%s\"): %s" % (shots[index + 1]["id"], shots[index + 1]["set"], shots[index + 1]["line"] or "silent"))
-    earlier = [tile["shot"] for tile in plan["tiles"] if tile["role"] == "EARLIER"]
+    earlier = [tile["shot"] for tile in tiles if tile["role"] == "EARLIER"]
     if earlier:
         lines.append("Last earlier shot in the same set (%s): %s" % (earlier[0], {s["id"]: s["line"] for s in shots}[earlier[0]] or "silent"))
+    return lines
+
+
+def build_prompt(key: str, spec: Dict[str, Any], settings: Dict[str, Any], story: Dict[str, Any], index: int,
+                 shots: Sequence[Dict[str, Any]], plan: Dict[str, Any], measured: Optional[Dict[str, Any]]) -> str:
+    lines = shot_lines(settings, story, index, shots, plan["tiles"], bool(spec.get("script")))
     lines.append("The image is a sheet of %d frames from the rendered video, each labelled in its top-left corner with the shot id and "
                  "frame number, in reading order: %s. The label boxes are added for this review and are not part of the picture."
                  % (len(plan["tiles"]), describe_tiles(plan["tiles"])))
@@ -679,6 +690,209 @@ def settle_votes(record: Dict[str, Any], more: Sequence[Dict[str, Any]]) -> None
         record["picture_status"] = record["status"]
 
 
+def second_of(record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The second opinion on a judge's fail as it stands; none when it was not asked or the judge has spoken since."""
+    second = (record or {}).get("second") or {}
+    current = bool(record) and record.get("status") == "fail" and second.get("answers") == record.get("reason")
+    return second if current and second.get("status") in ("pass", "fail") else None
+
+
+def disputed(entry: Dict[str, Any], key: str, spec: Dict[str, Any], margin: float, every: bool = False) -> bool:
+    """Whether one judge's fail on a shot goes to the second opinion.
+
+    It does when it is still within margin of the threshold after the votes, or is the only fail on its shot that no
+    second opinion has overruled; with every, any fail does. A fail backed by geometry or by measurement, one that
+    states no reason to answer, and one the second opinion has already answered are never put to it.
+    """
+    record = entry["judges"].get(key) or {}
+    if record.get("status") != "fail" or (record.get("geometry") or {}).get("status") == "fail" or second_of(record):
+        return False
+    if any(defect.get("key") == "measured_dark" for defect in record.get("defects") or []):
+        return False
+    if not str(record.get("reason") or "").strip() or not (record.get("render") or {}).get(entry["id"]):
+        return False
+    others = [k for k in SHOT_JUDGES if k != key and (entry["judges"].get(k) or {}).get("status") == "fail"
+              and (second_of(entry["judges"][k]) or {}).get("status") != "pass"]
+    score = record.get("score")
+    return every or not others or (score is not None and abs(score - float(spec.get("threshold", 6))) <= margin)
+
+
+def second_tiles(spec: Dict[str, Any], frames: int, index: int, shots: Sequence[Dict[str, Any]], meta: Dict[str, Any],
+                 videos: Dict[str, Path]) -> List[Dict[str, Any]]:
+    """The frames the second opinion is shown, one image each: the ones the judge saw and, when the judge saw fewer
+    than frames of the shot, that many more spread evenly across it."""
+    own = plan_sheet(spec, index, shots, meta, videos)["tiles"]
+    tiles = {(tile["role"], tile["frame"]): tile for tile in own}
+    if sum(1 for tile in own if not tile["role"]) < frames:
+        for tile in plan_sheet(dict(spec, frames=frames), index, shots, meta, videos)["tiles"]:
+            tiles.setdefault((tile["role"], tile["frame"]), tile)
+    return sorted(tiles.values(), key=lambda tile: (("PREV", "", "EARLIER").index(tile["role"]), tile["frame"]))
+
+
+def second_rules(settings: Dict[str, Any]) -> Dict[str, str]:
+    """The rules every second opinion answers whatever the judge's concern, by name, in the rubric's own words."""
+    rules: Dict[str, str] = {}
+    for path in settings["second_opinion"].get("rules") or []:
+        judge, _, name = str(path).partition(".")
+        spec = (settings["judges"].get(judge) or {})
+        flag = (spec.get("flags") or {}).get(name)
+        listed = [d["text"] for d in spec.get("fail_if") or [] if d["key"] == name]
+        if not flag and not listed:
+            raise QualityError("second_opinion.rules names %r, which is no fail condition or flag of a judge" % path)
+        rules[name] = flag["text"] if flag else "a character shows this: %s" % listed[0]
+    return rules
+
+
+def second_prompt(spec: Dict[str, Any], settings: Dict[str, Any], story: Dict[str, Any], index: int, shots: Sequence[Dict[str, Any]],
+                  tiles: Sequence[Dict[str, Any]], record: Dict[str, Any]) -> str:
+    """The question put to the second opinion on one judge's fail: the shot, the rules, what the judge said, and how to answer."""
+    opinion = settings["second_opinion"]
+    rules = second_rules(settings)
+    lines = shot_lines(settings, story, index, shots, tiles, True)
+    lines.append("The %d images are single frames from the rendered video, in this order, each labelled in its top-left corner with the "
+                 "shot id and frame number: %s. The label boxes are added for this review and are not part of the picture."
+                 % (len(tiles), describe_tiles(tiles)))
+    lines += ["", "The first reviewer judged: %s." % spec["title"], spec["question"]]
+    if spec.get("notes"):
+        lines.append(spec["notes"])
+    lines += accepted_lines(settings)
+    lines.append("The first reviewer's fail conditions:")
+    lines += ["- %s: %s" % (d["key"], d["text"]) for d in spec["fail_if"]]
+    lines += ["- %s: true when %s" % (name, flag["text"]) for name, flag in (spec.get("flags") or {}).items()]
+    score = "no score" if record.get("score") is None else "%g of 10" % record["score"]
+    lines += ["", "The first reviewer failed shot %s, with %s (pass mark %g), on frames %s." % (
+        shots[index]["id"], score, float(spec.get("threshold", 6)), " ".join("F%d" % frame for frame in record.get("frames") or []) or "not recorded")]
+    if record.get("visible"):
+        lines.append("What it said the frames show: %s" % record["visible"])
+    lines.append("Its reason, word for word: %s" % record["reason"])
+    if record.get("defects"):
+        lines.append("Fail conditions it reported: %s" % "; ".join("%s (%s)" % (d["key"], d.get("where") or "no place given")
+                                                                     for d in record["defects"]))
+    if record.get("votes"):
+        lines.append("It was asked %d times; each answer: %s" % (len(record["votes"]), " / ".join(
+            "%s%s: %s" % (vote["status"], "" if vote.get("score") is None else " %g" % vote["score"], vote.get("reason", "")) for vote in record["votes"])))
+    lines += ["", opinion["question"], "Whatever the first reviewer's concern, a shot that shows one of these is never passed. Answer each "
+              "under \"rules\", true or false, from the frames:"]
+    lines += ["- %s: true when %s" % item for item in rules.items()]
+    lines.append('Reply with JSON only: {"visible": "what the frames show, frame by frame", "rules": {%s}, "verdict": "uphold or overrule", '
+                 '"frames": [the frame numbers that show it], "reason": "one or two sentences: what those frames show"}'
+                 % ", ".join('"%s": false' % name for name in rules))
+    return "\n".join(lines)
+
+
+def second_verdict(reply: Dict[str, Any], shown: Sequence[int], rules: Sequence[str]) -> Dict[str, Any]:
+    """Pass (the fail is overruled) or fail (it stands) from the second opinion's reply.
+
+    It passes only when the reply says overrule, answers none of the rules true, gives a reason and names at least
+    one frame of the shot it was shown. Anything else leaves the judge's fail standing.
+    """
+    answers = reply.get("rules") if isinstance(reply.get("rules"), dict) else {}
+    raised = [name for name in rules if answers.get(name) is True]
+    frames: List[int] = []
+    for item in reply.get("frames") if isinstance(reply.get("frames"), list) else []:
+        digits = str(item).strip().lstrip("Ff")
+        if not isinstance(item, bool) and digits.isdigit() and int(digits) in shown and int(digits) not in frames:
+            frames.append(int(digits))
+    reason = " ".join(str(reply.get("reason") or "").split())
+    wants = str(reply.get("verdict") or "").strip().lower() == "overrule"
+    refused = ""
+    if wants and raised:
+        refused = "said overrule but answered %s true" % ", ".join(raised)
+    elif wants and not frames:
+        refused = "said overrule but named no frame it was shown"
+    elif wants and not reason:
+        refused = "said overrule but gave no reason"
+    return {"status": "pass" if wants and not refused else "fail", "reason": "%s: %s" % (refused, reason) if refused else reason,
+            "frames": sorted(frames), "rules": raised, "visible": str(reply.get("visible") or "")}
+
+
+def second_opinions(job: Path, settings: Dict[str, Any], story: Dict[str, Any], meta: Dict[str, Any], shots: Sequence[Dict[str, Any]],
+                    videos: Dict[str, Path], entries: Dict[str, Dict[str, Any]], budget: SharedBudget,
+                    reading: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Put every disputed fail in the report to the second-opinion model, once, and write its overrules.
+
+    Each answer is kept on the judge's record under second. A pass becomes a row in <job>/quality/overrules.json
+    marked as written by the second opinion and tied to the render it was read from; a fail, or no answer, leaves the
+    judge's fail standing. A fail a reader has already held or overruled for this render is not asked. The calls go
+    through the run's budget, so they are on the ledger and under the job's ceiling.
+    """
+    opinion = settings["second_opinion"]
+    who = "%s (%s %s)" % (SECOND_MARK, opinion["provider"], opinion["model"])
+    asking = dict(settings, provider=opinion["provider"], model=opinion["model"], system=opinion["system"])
+    rules = list(second_rules(settings))
+    height = int(opinion.get("tile_height", 1280))
+    path = job / "quality" / "overrules.json"
+    listed = read_json(path, required=False) or {}
+    held = (reading or {}).get("verdicts") or {}
+
+    def settled(shot_id: str, key: str) -> bool:
+        record = entries[shot_id]["judges"][key]
+        same = [item for kind in ("holds", "overrules") for item in listed.get(kind) or []
+                if str(item.get("shot")) == shot_id and str(item.get("judge")) == key and item.get("render") == record["render"][shot_id]
+                and (kind == "holds" or item.get("answers") == record.get("reason"))]
+        return bool(same) or (held.get(shot_id) or {}).get(key) == "fail"
+
+    def images_of(item: Tuple[int, str]) -> List[Tuple[Dict[str, Any], Path]]:
+        spec = settings["judges"][item[1]]
+        return [(tile, job / "quality" / "sheets" / ("%s_f%d_%s%d.jpg" % (tile["shot"], tile["frame"], str(spec.get("video", "clean"))[:3], height)))
+                for tile in second_tiles(spec, int(opinion.get("frames", 6)), item[0], shots, meta, videos)]
+
+    def cut(pair: Tuple[Dict[str, Any], Path]) -> None:
+        try:
+            build_sheet([pair[0]], pair[1], height, 1)
+        except (QualityError, EditError):
+            pass
+
+    def one(item: Tuple[int, str]) -> Dict[str, Any]:
+        index, key = item
+        record = entries[shots[index]["id"]]["judges"][key]
+        pairs = images_of(item)
+        shown = [tile["frame"] for tile, _ in pairs if not tile["role"]]
+        try:
+            if not all(image.is_file() for _, image in pairs):
+                raise QualityError("could not cut the frames")
+            reply = ask(asking, budget, second_prompt(settings["judges"][key], settings, story, index, shots, [tile for tile, _ in pairs], record),
+                        [image for _, image in pairs], int(opinion.get("max_output_tokens", 3000)), job / "quality" / "manual",
+                        "%s_%s_second" % (shots[index]["id"], key), ("verdict",))
+        except (vision.BudgetExceeded, vision.Pending, vision.VisionError, QualityError, EditError) as exc:
+            return {"status": "error", "by": who, "answers": record["reason"], "reason": "not asked: %s" % str(exc)[:200]}
+        return dict(second_verdict(reply, shown, rules), by=who, answers=record["reason"], shown=shown)
+
+    before = budget.summary()
+    asked: List[Tuple[int, str]] = []
+    rows: List[Dict[str, Any]] = []
+    while True:
+        pending = [(index, key) for index, shot in enumerate(shots) for key in SHOT_JUDGES
+                   if (index, key) not in asked
+                   and disputed(entries[shot["id"]], key, settings["judges"][key], float(opinion.get("margin", 1)), opinion.get("scope") == "all")
+                   and not settled(shot["id"], key)]
+        if not pending:
+            break
+        asked += pending
+        with ThreadPoolExecutor(max_workers=max(1, int(settings.get("workers", 8)))) as pool:
+            fresh = {image: (tile, image) for item in pending for tile, image in images_of(item) if not image.is_file()}
+            list(pool.map(cut, fresh.values()))
+            answers = list(pool.map(one, pending))
+        for (index, key), answer in zip(pending, answers):
+            shot_id = shots[index]["id"]
+            record = entries[shot_id]["judges"][key]
+            record["second"] = answer
+            if answer["status"] == "pass":
+                rows.append({"shot": shot_id, "judge": key, "render": record["render"][shot_id], "answers": record["reason"],
+                             "frames": answer["frames"], "reason": answer["reason"], "by": who})
+    if rows:
+        fresh_pairs = {(row["shot"], row["judge"]) for row in rows}
+        kept = [item for item in listed.get("overrules") or []
+                if not (str(item.get("by") or "").startswith(SECOND_MARK) and (item.get("shot"), item.get("judge")) in fresh_pairs)]
+        write_json(path, dict(listed, overrules=kept + rows))
+    after = budget.summary()
+    names = {status: ["%s/%s" % (shots[index]["id"], key) for index, key in asked
+                      if entries[shots[index]["id"]]["judges"][key]["second"]["status"] == status] for status in ("pass", "fail", "error")}
+    usage = {name: after[name] - before[name] for name in ("calls", "input_tokens", "output_tokens")}
+    return dict(usage, cost_usd=round(after["cost_usd"] - before["cost_usd"], 6), provider=opinion["provider"], model=opinion["model"],
+                asked=len(asked), overruled=names["pass"], upheld=names["fail"], unanswered=names["error"])
+
+
 def standing(record: Optional[Dict[str, Any]]) -> bool:
     """A judge's fail that no written overrule has set aside, or a fail the reader holds whatever the judge said."""
     return bool(record) and bool(record.get("held") or (record.get("status") == "fail" and not record.get("overruled")))
@@ -688,7 +902,8 @@ def apply_overrules(job: Path, doc: Dict[str, Any], reading: Optional[Dict[str, 
     """Apply the reader's record in <job>/quality/overrules.json: judge fails overruled, and fails held that a judge passed.
 
     An overrule is {"shot", "judge", "render", "answers", "frames", "reason"}: the frames the reader looked at and what they
-    show, the judge's reason it answers word for word, and the mark of the render it was read from. A shot rendered
+    show, the judge's reason it answers word for word, and the mark of the render it was read from. A row with "by" was
+    written by someone other than the file's reader: the second opinion writes its own rows that way. A shot rendered
     again, or a judge that has spoken again, is read again. A fail from geometry or measurement and a fail the
     reader holds are never overruled.
 
@@ -753,9 +968,10 @@ def apply_overrules(job: Path, doc: Dict[str, Any], reading: Optional[Dict[str, 
             void.append({"shot": shot["id"], "judge": key, "why": why})
             continue
         inside("overrule", shot, key, frames)
-        record["overruled"] = {"by": reader, "frames": frames, "reason": item["reason"]}
+        by = str(item.get("by") or reader)
+        record["overruled"] = {"by": by, "frames": frames, "reason": item["reason"]}
         applied.append({"shot": shot["id"], "judge": key, "score": record.get("score"), "defects": [d["key"] for d in record.get("defects") or []],
-                        "judge_reason": record.get("reason", ""), "frames": frames, "reason": item["reason"]})
+                        "judge_reason": record.get("reason", ""), "frames": frames, "reason": item["reason"], "by": by})
     doc["overrules"] = {"reader": reader, "applied": applied, "void": void, "held": holds}
 
 
@@ -804,6 +1020,7 @@ def summarise(doc: Dict[str, Any]) -> Dict[str, Any]:
 
     weakest = [{"shot": s["id"], "failed": s["failed"]} for s in sorted(shots, key=weakness)[:8] if s.get("failed")]
     voted = [("%s/%s" % (s["id"], key), s["judges"][key]["status"]) for s in shots for key in SHOT_JUDGES if (s["judges"].get(key) or {}).get("votes")]
+    seconds = [("%s/%s" % (s["id"], key), second_of(s["judges"].get(key))) for s in shots for key in SHOT_JUDGES]
     return {"shots": len(shots), "pass": sum(1 for s in shots if s["status"] == "pass"), "weakest": weakest,
             "fail": sum(1 for s in shots if s["status"] == "fail"),
             "incomplete": sum(1 for s in shots if s["status"] == "incomplete"),
@@ -812,6 +1029,9 @@ def summarise(doc: Dict[str, Any]) -> Dict[str, Any]:
             "judges": per_judge, "failing_by_set": by_set, "frames_sampled": len(frames), "geometry_sources": sources,
             "stale": {shot_id: keys for shot_id, keys in stale.items() if keys},
             "voted": {"kept": [name for name, status in voted if status == "fail"], "cleared": [name for name, status in voted if status == "pass"]},
+            "second_opinion": {"by": sorted({second["by"] for _, second in seconds if second}),
+                               "upheld": [name for name, second in seconds if second and second["status"] == "fail"],
+                               "overruled": [name for name, second in seconds if second and second["status"] == "pass"]},
             "provider": doc["config"]["provider"], "model": doc["config"]["model"], "spend": doc.get("usage") or {}}
 
 
@@ -910,6 +1130,12 @@ def markdown(doc: Dict[str, Any]) -> str:
         out += ["", "Fails close to the threshold, or alone on their shot, were asked again and settled by the majority of the votes: "
                 "%d stayed fails (%s); %d became passes (%s)." % (len(voted["kept"]), " ".join(voted["kept"]) or "none",
                                                                 len(voted["cleared"]), " ".join(voted["cleared"]) or "none")]
+    asked = summary.get("second_opinion") or {}
+    if asked.get("upheld") or asked.get("overruled"):
+        out += ["", "Fails still disputed after the votes (close to the threshold, or alone on their shot) were put to a %s on more frames "
+                "of the shot: %d upheld, which stand (%s); %d overruled in writing (%s), listed under Overruled fails."
+                % (" and a ".join(asked["by"]), len(asked["upheld"]), " ".join(asked["upheld"]) or "none",
+                   len(asked["overruled"]), " ".join(asked["overruled"]) or "none")]
     video = doc.get("video_judge")
     if video:
         out += ["", "## Whole video", ""]
@@ -940,6 +1166,9 @@ def markdown(doc: Dict[str, Any]) -> str:
                     score += ", %d of %d votes" % (sum(1 for v in record["votes"] if v["status"] == "fail"), len(record["votes"]))
                 out.append("  - %s%s%s: %s%s" % (key, score, " [%s]" % keys if keys else "", record.get("reason", ""),
                                                 " (@@%s@@)" % record["sheet"] if record.get("sheet") else ""))
+                if (second_of(record) or {}).get("status") == "fail":
+                    out.append("    - upheld by the %s%s: %s" % (record["second"]["by"], " (frames %s)" % " ".join(
+                        str(f) for f in record["second"]["frames"]) if record["second"]["frames"] else "", record["second"]["reason"]))
         out.append("")
     overrules = doc.get("overrules") or {}
     if overrules.get("held"):
@@ -954,16 +1183,22 @@ def markdown(doc: Dict[str, Any]) -> str:
             out.append("| %s |" % " | ".join(" ".join(str(cell).replace("|", "/").split()) for cell in cells))
         out.append("")
     if overrules.get("applied") or overrules.get("void"):
+        readers = sorted({row.get("by") or overrules.get("reader") or "a reader" for row in overrules.get("applied") or []},
+                         key=lambda reader: (reader.startswith(SECOND_MARK), reader))
         out += ["## Overruled fails", "",
                 "Read from the frames by %s. Each row is a judge's fail that no longer fails its shot, with the judge's reason and the "
-                "reader's beside it. Shots that pass because of them: %d. Disagree with a row and that fail stands again."
-                % (overrules.get("reader") or "a reader", summary["pass_by_overrule"]), ""]
+                "reader's beside it. Shots that pass because of them: %d. Disagree with a row and that fail stands again.%s"
+                % (" and ".join("a " + reader if reader.startswith(SECOND_MARK) else reader for reader in readers)
+                   or overrules.get("reader") or "a reader", summary["pass_by_overrule"],
+                   " A row read by a second opinion was written by that model from the frames it was shown, not by a person."
+                   if any(reader.startswith(SECOND_MARK) for reader in readers) else ""), ""]
         if overrules.get("applied"):
-            out += ["| shot | judge | the judge's reason | the reader's reason | frames read |", "|---|---|---|---|---|"]
+            out += ["| shot | judge | the judge's reason | the reader's reason | frames read | read by |", "|---|---|---|---|---|---|"]
             for row in overrules["applied"]:
                 cells = [row["shot"], "%s%s%s" % (row["judge"], "" if row.get("score") is None else " %.0f/10" % row["score"],
                                                   " [%s]" % ", ".join(row["defects"]) if row.get("defects") else ""),
-                         row["judge_reason"], row["reason"], " ".join(str(frame) for frame in row["frames"])]
+                         row["judge_reason"], row["reason"], " ".join(str(frame) for frame in row["frames"]),
+                         row.get("by") or overrules.get("reader") or "a reader"]
                 out.append("| %s |" % " | ".join(" ".join(str(cell).replace("|", "/").split()) for cell in cells))
         if overrules.get("void"):
             out += ["", "Not applied: %s." % "; ".join("%s/%s (%s)" % (row["shot"], row["judge"], row["why"]) for row in overrules["void"])]
@@ -1024,12 +1259,14 @@ def run_quality(job: Path, video: Optional[Path] = None, final: Optional[Path] =
                 judges: Optional[Sequence[str]] = None, overrides: Optional[Dict[str, Any]] = None, out: Optional[Path] = None,
                 human: Optional[Path] = None, baseline: Optional[Path] = None, against: Optional[Path] = None,
                 report_only: bool = False, posture: Optional[Path] = None, changed: bool = False,
-                confirm: bool = False) -> Dict[str, Any]:
+                confirm: bool = False, second_only: bool = False) -> Dict[str, Any]:
     """Judge the rendered video of a job (or the listed shots and judges) and write the reports.
 
     With changed, only the verdicts that are missing, failed to answer or were set aside as stale are judged again.
     Borderline fails among the verdicts judged in the run are put to more votes; confirm does what changed does
-    and also puts every borderline fail already in the report to the vote.
+    and also puts every borderline fail already in the report to the vote. When a second-opinion model is set, every
+    disputed fail in the report that it has not answered is put to it after the votes; second_only does only that,
+    on the report as it stands, and runs no judge.
     """
     changed = changed or confirm
     job = Path(job)
@@ -1056,10 +1293,19 @@ def run_quality(job: Path, video: Optional[Path] = None, final: Optional[Path] =
         return existing
     if settings["provider"] != "manual" and not settings["model"]:
         raise QualityError("no model set; pass --model (python -m pipeline.judge models --provider %s lists them)" % settings["provider"])
+    opinion = settings.get("second_opinion") or {}
+    if second_only and not opinion.get("model"):
+        raise QualityError("--second-only needs a second-opinion model; pass --second-provider and --second-model")
+    if opinion.get("model") and (opinion.get("provider"), opinion["model"]) == (settings["provider"], settings["model"]):
+        raise QualityError("the second opinion must come from another model than the judges (%s)" % settings["model"])
+    if second_only and not existing.get("shots"):
+        raise QualityError("%s has no results to put to a second opinion" % out)
     meta, all_shots = load_shots(job)
     known = [s["id"] for s in all_shots]
     every = SHOT_JUDGES + (VIDEO_JUDGE,)
     wanted_judges = list(judges) if judges else list(SHOT_JUDGES) + ([VIDEO_JUDGE] if shots is None and not changed else [])
+    if second_only:
+        wanted_judges = []
     unknown = [k for k in wanted_judges if k not in every]
     if unknown:
         raise QualityError("unknown judges: %s" % ", ".join(unknown))
@@ -1193,6 +1439,8 @@ def run_quality(job: Path, video: Optional[Path] = None, final: Optional[Path] =
             more = list(pool.map(again, pending))
         for (index, key), extra in zip(pending, more):
             settle_votes(entries[all_shots[index]["id"]]["judges"][key], extra)
+    second = second_opinions(job, settings, story, meta, all_shots, videos, entries, budget,
+                             read_json(human) if human is not None else None) if opinion.get("model") else None
     doc = dict(existing)
     if VIDEO_JUDGE in wanted_judges and not (changed and (existing.get("video_judge") or {}).get("status") in ("pass", "fail")):
         doc["video_judge"] = judge_video(settings, story, all_shots, meta, videos["clean"], sheets_dir, job, budget)
@@ -1202,7 +1450,9 @@ def run_quality(job: Path, video: Optional[Path] = None, final: Optional[Path] =
     usage = budget.summary()
     usage["seconds"] = round(time.time() - started, 1)
     record = dict(usage, at=time.strftime("%Y-%m-%dT%H:%M:%S"), out=out.name, provider=settings["provider"], model=settings["model"],
-                  shots=len(selected), judges=wanted_judges, video=stamps["clean"], voted=len(asked))
+                  shots=0 if second_only else len(selected), judges=wanted_judges, video=stamps["clean"], voted=len(asked))
+    if second is not None:
+        record["second"] = second
     ledger["runs"].append(record)
     write_json(ledger_path, ledger)
     runs = list(existing.get("runs") or []) + [record]
@@ -1242,15 +1492,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="judge only what is missing or was set aside because its shot was rendered again")
     parser.add_argument("--confirm", action="store_true",
                         help="as --changed, and also put every borderline fail already in the report to three votes")
+    parser.add_argument("--second-provider", choices=["gemini", "anthropic", "manual"], help="provider of the second-opinion model")
+    parser.add_argument("--second-model", help="model that gives a second opinion on disputed fails; another one than --model")
+    parser.add_argument("--second-only", action="store_true",
+                        help="run no judge: put the disputed fails already in the report to the second opinion")
     args = parser.parse_args(argv)
     try:
         overrides = parse_sets(args.sets)
         for name, value in (("provider", args.provider), ("model", args.model), ("ceiling_usd", args.ceiling), ("workers", args.workers)):
             if value is not None:
                 overrides[name] = value
+        for name, value in (("provider", args.second_provider), ("model", args.second_model)):
+            if value is not None:
+                overrides.setdefault("second_opinion", {})[name] = value
         doc = run_quality(args.job, args.video, args.final, args.shots.split(",") if args.shots else None,
                           args.judges.split(",") if args.judges else None, overrides, args.out, args.human, args.baseline,
-                          args.compare, args.report_only, args.posture, args.changed, args.confirm)
+                          args.compare, args.report_only, args.posture, args.changed, args.confirm, args.second_only)
     except (QualityError, EditError, vision.VisionError) as exc:
         print("quality: %s" % exc, file=sys.stderr)
         return 1
@@ -1263,6 +1520,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if voted["kept"] or voted["cleared"]:
         print("put to the vote: %d stayed fails (%s), %d became passes (%s)" % (len(voted["kept"]), " ".join(voted["kept"]), len(voted["cleared"]),
                                                                            " ".join(voted["cleared"])))
+    asked = summary["second_opinion"]
+    if asked["upheld"] or asked["overruled"]:
+        print("second opinion: %d upheld (%s), %d overruled (%s)" % (len(asked["upheld"]), " ".join(asked["upheld"]), len(asked["overruled"]),
+                                                                    " ".join(asked["overruled"])))
     spend = summary["spend"]
     print("spend $%.4f over %d calls (job total $%.4f of $%.2f)" % (spend.get("cost_usd", 0.0), spend.get("calls", 0),
                                                                   spend.get("job_total_usd", 0.0), spend.get("ceiling_usd", 0.0)))

@@ -600,6 +600,133 @@ def test_a_fail_read_from_the_frames_and_overruled_in_writing_passes_the_shot(jo
     assert by_id(doc)["s02"]["status"] == "fail" and "overrules" not in doc and "## Overruled fails" not in (job / "QUALITY.md").read_text()
 
 
+SECOND = {"second_opinion": {"provider": "anthropic", "model": "second-model"}, "sets": {"hall": "a corridor with one white door"}}
+SECOND_BY = "second opinion (anthropic second-model)"
+
+
+def second_ask(first, replies, log):
+    titles = {spec["title"]: key for key, spec in json.loads(quality.RUBRIC_PATH.read_text())["judges"].items()}
+
+    def ask(provider, model, system, prompt, images, **kwargs):
+        if model != "second-model":
+            return first(provider, model, system, prompt, images, **kwargs)
+        key = titles[prompt.split("The first reviewer judged: ", 1)[1].split(".\n", 1)[0]]
+        log.append((shot_of(prompt), key, prompt, list(images)))
+        reply = replies[(shot_of(prompt), key)]
+        return {"text": json.dumps(reply), "json": reply, "usage": {"input_tokens": 2000, "output_tokens": 200}, "cost_usd": 0.01,
+                "model": model, "provider": provider, "price_assumed": False}
+    return ask
+
+
+def test_the_second_opinion_overrules_a_disputed_fail_in_writing_and_upholds_another(job, monkeypatch):
+    first = fake_ask({("s02", "posture"): {"visible": "mom stands", "defects": [{"key": "idle", "where": "mom, F45"}], "score": 3, "reason": "just stands"},
+                      ("s03", "motion"): {"defects": [{"key": "statue"}], "score": 2, "reason": "frozen"}})
+    log = []
+    replies = {("s02", "posture"): {"visible": "F35 the hand rises, F52 it is on the lever", "rules": {"handle_without_grip": False},
+                                    "verdict": "overrule", "frames": [35, "F52", 99], "reason": "the hand closes round the lever"},
+               ("s03", "motion"): {"rules": {}, "verdict": "uphold", "frames": [65], "reason": "nothing moves in any frame"}}
+    monkeypatch.setattr(vision, "ask", second_ask(first, replies, log))
+    doc = quality.run_quality(job, judges=["posture", "motion"], overrides=SECOND)
+    shots = by_id(doc)
+    record = shots["s02"]["judges"]["posture"]
+    assert shots["s02"]["status"] == "pass" and shots["s02"]["overruled"] == ["posture"] and len(record["votes"]) == 3
+    assert record["status"] == "fail" and record["overruled"] == {"by": SECOND_BY, "frames": [35, 52], "reason": "the hand closes round the lever"}
+    assert record["second"]["status"] == "pass" and record["second"]["shown"] == [32, 35, 37, 42, 45, 47, 52, 55, 57]
+    assert json.loads((job / "quality" / "overrules.json").read_text()) == {"overrules": [
+        {"shot": "s02", "judge": "posture", "render": record["render"]["s02"], "answers": "just stands", "frames": [35, 52],
+         "reason": "the hand closes round the lever", "by": SECOND_BY}]}
+    held = shots["s03"]["judges"]["motion"]
+    assert shots["s03"]["status"] == "fail" and held["second"]["status"] == "fail" and "overruled" not in held
+    assert sorted(item[:2] for item in log) == [("s02", "posture"), ("s03", "motion")]
+    prompt, images = [(item[2], item[3]) for item in log if item[0] == "s02"][0]
+    assert [image.name for image in images] == ["s02_f%d_cle1280.jpg" % frame for frame in record["second"]["shown"]]
+    assert "s02 F32, s02 F35" in prompt and "MOM: Don't open it." in prompt and "NARRATOR: My mom texted" in prompt
+    assert 'About the set "hall": a corridor with one white door' in prompt
+    assert "Its reason, word for word: just stands" in prompt and "idle (mom, F45)" in prompt and "It was asked 3 times" in prompt
+    for rule in ("- splayed: true when a character shows this: limbs splayed", "- handle_without_grip: true when a character reaches for",
+                 "- moved_by_nothing: true when something a hand should be moving moves without one"):
+        assert rule in prompt
+    assert '"rules": {"splayed": false, "handle_without_grip": false, "moved_by_nothing": false}' in prompt
+    assert "A defect that shows in any one frame is enough for the fail to stand" in prompt
+    run = doc["runs"][-1]
+    assert run["second"] == {"calls": 2, "input_tokens": 4000, "output_tokens": 400, "cost_usd": 0.02, "provider": "anthropic",
+                             "model": "second-model", "asked": 2, "overruled": ["s02/posture"], "upheld": ["s03/motion"], "unanswered": []}
+    assert run["calls"] == 14 and run["cost_usd"] == 0.032 and json.loads((job / "quality" / "ledger.json").read_text())["runs"] == [run]
+    assert doc["summary"]["second_opinion"] == {"by": [SECOND_BY], "upheld": ["s03/motion"], "overruled": ["s02/posture"]}
+    report = (job / "QUALITY.md").read_text()
+    assert "| s02 | posture 3/10 [idle] | just stands | the hand closes round the lever | 35 52 | %s |" % SECOND_BY in report
+    assert "Read from the frames by a %s." % SECOND_BY in report and "not by a person" in report
+    assert "    - upheld by the %s (frames 65): nothing moves in any frame" % SECOND_BY in report
+    assert "1 upheld, which stand (s03/motion); 1 overruled in writing (s02/posture)" in report
+    del log[:]
+    again = quality.run_quality(job, overrides=SECOND, second_only=True)
+    assert log == [] and again["runs"][-1]["calls"] == 0 and by_id(again)["s02"]["status"] == "pass"
+    monkeypatch.setattr(vision, "ask", second_ask(fake_ask({("s02", "posture"): {"defects": [{"key": "idle"}], "score": 3, "reason": "still idle"}}),
+                                                  {("s02", "posture"): {"verdict": "uphold", "frames": [45], "reason": "arms hang"}}, log))
+    doc = quality.run_quality(job, shots=["s02"], judges=["posture"], overrides=SECOND)
+    assert [item[:2] for item in log] == [("s02", "posture")] and by_id(doc)["s02"]["failed"] == ["posture"]
+    assert doc["overrules"]["void"] == [{"shot": "s02", "judge": "posture", "why": "the judge has given a new verdict since it was read"}]
+
+
+def test_the_second_opinion_is_not_asked_about_geometry_holds_or_clear_fails(job, monkeypatch):
+    (job / "posture.json").write_text(json.dumps({"version": 1, "shots": {
+        "s03": {"status": "fail", "frames": [{"frame": 70, "issues": [{"kind": "stiff_arms", "actor": "mom", "detail": ""}]}]}}}))
+    first = fake_ask({("s01", "posture"): {"defects": [{"key": "arms_out"}], "score": 2, "reason": "arms out"},
+                      ("s01", "clipping"): {"defects": [{"key": "floating"}], "score": 2, "reason": "floats"},
+                      ("s02", "posture"): {"defects": [{"key": "idle"}], "score": 3, "reason": "just stands"},
+                      ("s03", "posture"): {"defects": [{"key": "arms_out"}], "score": 2, "reason": "arms out"}})
+    log = []
+    replies = {("s01", "posture"): {"rules": {"handle_without_grip": True}, "verdict": "overrule", "frames": [5], "reason": "the arms are down"},
+               ("s01", "clipping"): {"rules": {}, "verdict": "overrule", "frames": [999], "reason": "she stands on the floor"}}
+    monkeypatch.setattr(vision, "ask", second_ask(first, replies, log))
+    doc = quality.run_quality(job, judges=["posture", "clipping"])
+    assert "second" not in doc["runs"][-1] and doc["summary"]["second_opinion"] == {"by": [], "upheld": [], "overruled": []}
+    mark = by_id(doc)["s02"]["judges"]["posture"]["render"]["s02"]
+    path = job / "quality" / "overrules.json"
+    path.write_text(json.dumps({"reader": "a person", "holds": [{"shot": "s02", "judge": "posture", "render": mark, "frames": [45], "reason": "arms hang"}]}))
+    doc = quality.run_quality(job, overrides=SECOND, second_only=True)
+    assert log == [] and doc["runs"][-1]["second"]["asked"] == 0 and doc["summary"]["fail"] == 3
+    doc = quality.run_quality(job, overrides=quality.merge(SECOND, {"second_opinion": {"scope": "all"}}), second_only=True)
+    assert sorted(item[:2] for item in log) == [("s01", "clipping"), ("s01", "posture")]
+    judges = by_id(doc)["s01"]["judges"]
+    assert judges["posture"]["second"]["status"] == "fail" and judges["posture"]["second"]["rules"] == ["handle_without_grip"]
+    assert judges["posture"]["second"]["reason"] == "said overrule but answered handle_without_grip true: the arms are down"
+    assert judges["clipping"]["second"]["reason"] == "said overrule but named no frame it was shown: she stands on the floor"
+    assert by_id(doc)["s01"]["failed"] == ["posture", "clipping"] and "overrules" not in json.loads(path.read_text())
+    assert doc["summary"]["fail"] == 3 and doc["runs"][-1]["second"]["upheld"] == ["s01/posture", "s01/clipping"]
+
+
+def test_a_fail_left_alone_by_a_second_opinion_overrule_is_asked_as_well(job, monkeypatch):
+    first = fake_ask({("s01", "posture"): {"defects": [], "score": 5, "reason": "a little stiff"},
+                      ("s01", "clipping"): {"defects": [{"key": "floating"}], "score": 2, "reason": "floats"}})
+    log = []
+    replies = {("s01", "posture"): {"rules": {}, "verdict": "overrule", "frames": [15], "reason": "the arm swings"},
+               ("s01", "clipping"): {"rules": {}, "verdict": "uphold", "frames": [15], "reason": "the feet are off the floor"}}
+    monkeypatch.setattr(vision, "ask", second_ask(first, replies, log))
+    doc = quality.run_quality(job, judges=["posture", "clipping"], overrides=SECOND)
+    assert [item[:2] for item in log] == [("s01", "posture"), ("s01", "clipping")]
+    assert by_id(doc)["s01"]["failed"] == ["clipping"] and by_id(doc)["s01"]["overruled"] == ["posture"]
+
+
+def test_the_second_opinion_is_under_the_ceiling_and_must_be_another_model(job, monkeypatch):
+    first = fake_ask({("s02", "posture"): {"defects": [{"key": "idle"}], "score": 3, "reason": "just stands"}})
+    log = []
+    replies = {("s02", "posture"): {"rules": {}, "verdict": "overrule", "frames": [45], "reason": "the hand is on the lever"}}
+    monkeypatch.setattr(vision, "ask", second_ask(first, replies, log))
+    quality.run_quality(job, judges=["posture"])
+    doc = quality.run_quality(job, overrides=quality.merge(SECOND, {"ceiling_usd": 0.01}), second_only=True)
+    second = by_id(doc)["s02"]["judges"]["posture"]["second"]
+    assert log == [] and second["status"] == "error" and "ceiling" in second["reason"] and by_id(doc)["s02"]["status"] == "fail"
+    assert doc["runs"][-1]["second"]["unanswered"] == ["s02/posture"] and doc["runs"][-1]["stopped_by_ceiling"] is True
+    assert not (job / "quality" / "overrules.json").exists()
+    doc = quality.run_quality(job, overrides=SECOND, second_only=True)
+    assert len(log) == 1 and by_id(doc)["s02"]["status"] == "pass" and doc["usage"]["job_total_usd"] == 0.016
+    with pytest.raises(quality.QualityError, match="another model than the judges"):
+        quality.run_quality(job, overrides={"second_opinion": {"provider": "gemini", "model": "fake-model"}})
+    with pytest.raises(quality.QualityError, match="--second-only needs a second-opinion model"):
+        quality.run_quality(job, second_only=True)
+
+
 def test_a_fail_from_geometry_is_never_overruled(job, monkeypatch):
     (job / "posture.json").write_text(json.dumps({"version": 1, "shots": {
         "s03": {"status": "fail", "frames": [{"frame": 70, "issues": [{"kind": "stiff_arms", "actor": "mom", "detail": ""}]}]}}}))
