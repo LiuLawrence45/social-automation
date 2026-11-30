@@ -1040,7 +1040,7 @@ def second_main(argv: List[str]) -> int:
               % (args.job.name, len(found), len(stale)))
         for item in stale:
             cuts = sorted({(file["cut"], file["rendered"]) for file in item["stale"]})
-            print("  %-16s %-9s %d frames cut %s, shot rendered %s: %s" % (
+            print("  %-16s %-9s %d frame files cut %s, shot rendered %s: %s" % (
                 "%s/%s" % (item["shot"], item["judge"]), "overruled" if item["status"] == "pass" else "upheld", len(item["stale"]),
                 clock(cuts[0][0]), clock(cuts[-1][1]), " ".join(file["file"] for file in item["stale"])))
         undated = ["%s/%s" % (item["shot"], item["judge"]) for item in found if item["undated"]]
