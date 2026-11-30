@@ -369,11 +369,28 @@ def test_a_shot_rendered_again_sets_its_verdicts_aside(job, monkeypatch):
     log = []
     monkeypatch.setattr(vision, "ask", fake_ask(log=log))
     doc = quality.run_quality(job, changed=True)
-    assert sorted(log) == sorted([("s02", key) for key in clean] + [("s03", "continuity"), ("s04", "continuity")])
-    assert doc["summary"]["pass"] == 4 and doc["summary"]["stale"] == {} and doc["video_judge"]["status"] == "stale"
+    shot_calls = [entry for entry in log if entry[1] != "video"]
+    assert sorted(shot_calls) == sorted([("s02", key) for key in clean] + [("s03", "continuity"), ("s04", "continuity")])
+    assert len(log) - len(shot_calls) == 3 and doc["video_judge"]["status"] == "pass" and len(doc["renders"]) == 2
+    assert doc["summary"]["pass"] == 4 and doc["summary"]["stale"] == {}
     log.clear()
-    doc = quality.run_quality(job, changed=True, judges=["continuity", "video"])
-    assert [key for _, key in log] == ["video"] * 3 and doc["video_judge"]["status"] == "pass" and len(doc["renders"]) == 2
+    doc = quality.run_quality(job, changed=True)
+    assert log == [] and doc["video_judge"]["status"] == "pass"
+
+
+def test_a_changed_run_judges_the_whole_video_again_when_the_shot_list_changed(job, monkeypatch):
+    monkeypatch.setattr(vision, "ask", fake_ask())
+    assert quality.run_quality(job)["video_judge"]["status"] == "pass"
+    cut = json.loads((job / "shots.json").read_text())
+    cut["shots"][1]["id"], cut["shots"][2]["id"] = cut["shots"][2]["id"], cut["shots"][1]["id"]
+    (job / "shots.json").write_text(json.dumps(cut))
+    doc = quality.run_quality(job, report_only=True)
+    assert doc["video_judge"]["status"] == "stale" and doc["summary"]["stale"] == {}
+    log = []
+    monkeypatch.setattr(vision, "ask", fake_ask(log=log))
+    doc = quality.run_quality(job, changed=True)
+    assert [key for _, key in log] == ["video"] * 3 and doc["video_judge"]["status"] == "pass"
+    assert list(doc["video_judge"]["render"]) == ["s01", "s03", "s02", "s04"]
 
 
 def test_measured_darkness_fails_lighting_whatever_the_model_says(job, monkeypatch):

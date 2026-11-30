@@ -338,15 +338,19 @@ def current_renders(videos: Dict[str, Path], shots: Sequence[Dict[str, Any]],
 
 
 def set_aside(doc: Dict[str, Any], current: Dict[str, Dict[str, bytes]], kinds: Dict[str, str]) -> None:
-    """Mark as stale every verdict given on frames that have since been rendered again; a stale verdict no longer counts."""
+    """Mark as stale every verdict given on frames that have since been rendered again, and the whole-video verdict
+    when the shot list changed; a stale verdict no longer counts."""
     registry = doc.get("renders") or {}
     records = [(kinds.get(key, "clean"), record) for shot in doc.get("shots") or [] for key, record in shot["judges"].items()]
     if isinstance(doc.get("video_judge"), dict):
         records.append(("clean", doc["video_judge"]))
     for kind, record in records:
         now = current.get(kind) or {}
+        marks = record.get("render") or {}
         changed = any(shot_id in now and mark in registry and not same_render(bytes.fromhex(registry[mark]), now[shot_id])
-                      for shot_id, mark in (record.get("render") or {}).items())
+                      for shot_id, mark in marks.items())
+        if record is doc.get("video_judge") and marks and now and list(marks) != list(now):
+            changed = True
         if changed and record.get("status") != "stale":
             record.update(judged=record.get("status"), status="stale")
 
@@ -1303,7 +1307,7 @@ def run_quality(job: Path, video: Optional[Path] = None, final: Optional[Path] =
     meta, all_shots = load_shots(job)
     known = [s["id"] for s in all_shots]
     every = SHOT_JUDGES + (VIDEO_JUDGE,)
-    wanted_judges = list(judges) if judges else list(SHOT_JUDGES) + ([VIDEO_JUDGE] if shots is None and not changed else [])
+    wanted_judges = list(judges) if judges else list(SHOT_JUDGES) + ([VIDEO_JUDGE] if shots is None else [])
     if second_only:
         wanted_judges = []
     unknown = [k for k in wanted_judges if k not in every]
@@ -1489,7 +1493,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--compare", type=Path, help="an earlier report for the before-and-after table")
     parser.add_argument("--report-only", action="store_true", help="rewrite the reports from the existing results without judging")
     parser.add_argument("--changed", action="store_true",
-                        help="judge only what is missing or was set aside because its shot was rendered again")
+                        help="judge only what is missing or was set aside because its shot was rendered again; "
+                             "the whole-video judge runs again (one call) when any shot or the shot list changed")
     parser.add_argument("--confirm", action="store_true",
                         help="as --changed, and also put every borderline fail already in the report to three votes")
     parser.add_argument("--second-provider", choices=["gemini", "anthropic", "manual"], help="provider of the second-opinion model")
