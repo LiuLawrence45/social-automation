@@ -85,7 +85,7 @@ DEFAULTS = {
 SETTINGS = {"ceiling_usd": 8.0, "fix_rounds": 3, "camera_ceiling_usd": 2.0, "writer_ceiling_usd": 0.5, "writer_seconds": None, "clean": True, "copy_to": None,
             "quality": {"provider": "gemini", "model": "gemini-3.8-flash"},
             "second_opinion": {"provider": "anthropic", "model": "claude-haiku-5-5"},
-            "prices": {"elevenlabs_usd_per_1k_credits": 0.30}}
+            "prices": {"elevenlabs_usd_per_1k_credits": 0.30, "elevenlabs_music_usd_per_minute": 0.15}}
 MUSIC = {"scary": "Slow, uneasy horror film underscore for a short story told at night: a low sustained drone, sparse detuned notes far apart, "
                   "tension that builds toward the end and stops dead on the final note.",
          "default": "Light, curious underscore for a short story: soft plucked notes over a warm pad, unhurried, a small lift at the end."}
@@ -620,14 +620,19 @@ class Make:
                 credits += float(item.get("cost") or 0.0)
             except (TypeError, ValueError):
                 pass
-        price = float(self.settings()["prices"]["elevenlabs_usd_per_1k_credits"])
+        prices = self.settings()["prices"]
+        price = float(prices["elevenlabs_usd_per_1k_credits"])
+        # The music endpoint reports no credit cost for a score, so a generated one is priced by its length.
+        music, score = report.get("music") or {}, 0.0
+        if report.get("provider") == "elevenlabs" and music.get("cached") is False and not music.get("cost") and "generation" in str(music.get("source")):
+            seconds = float(music.get("billed_seconds") or max(10.0, float(music.get("end") or 0.0) - float(music.get("start") or 0.0)))
+            score = seconds / 60.0 * float(prices["elevenlabs_music_usd_per_minute"])
         if report.get("provider") == "elevenlabs":
-            ledger_add(self.job, "sound", credits * price / 1000.0, {"credits": credits, "usd_per_1k_credits": price, "estimate": True})
-        music = report.get("music") or {}
-        unpriced = report.get("provider") == "elevenlabs" and music.get("cached") is False and not music.get("cost") and "generation" in str(music.get("source"))
+            ledger_add(self.job, "sound", credits * price / 1000.0 + score, {"credits": credits, "usd_per_1k_credits": price, "score_usd": round(score, 4),
+                                                                           "usd_per_music_minute": float(prices["elevenlabs_music_usd_per_minute"]), "estimate": True})
         return "%s%s, %.1f s bed, %s generated, %s reused, %d credits%s" % (made, report.get("provider", "?"), float(report.get("duration") or 0.0),
                                                                           report.get("generated", "?"), report.get("reused", "?"), credits,
-                                                                          "; a score was generated and the sound stage reports no cost for it, so it is not in the ledger" if unpriced else "")
+                                                                          "; score $%.4f by its length" % score if score else "")
 
     def changed_shots(self, stage: str) -> Optional[List[str]]:
         """Shot ids whose staging changed since this stage last finished; None means every shot."""

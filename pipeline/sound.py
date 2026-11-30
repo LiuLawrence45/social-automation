@@ -393,16 +393,17 @@ def _elevenlabs(prompt: str, seconds: float, influence: float, target: Path) -> 
     return None if cost is None else str(cost)
 
 
-def _elevenlabs_music(prompt: str, seconds: float, target: Path) -> None:
+def _elevenlabs_music(prompt: str, seconds: float, target: Path) -> Optional[str]:
+    """Generate the score at target; returns the credit cost when the endpoint reports one (it documents none)."""
     key = os.environ.get(KEY_VAR)
     if not key:
         raise SoundError("%s is not set in the environment" % KEY_VAR)
     body = json.dumps({"prompt": prompt, "music_length_ms": int(round(max(MUSIC_MIN_SECONDS, seconds) * 1000)),
                        "force_instrumental": True}).encode("utf-8")
     headers = {"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"}
-    status, data = 0, b""
+    status, response_headers, data = 0, {}, b""
     for attempt in range(RETRIES + 1):
-        status, _, data = http_post(MUSIC_URL, headers, body, timeout=600.0)
+        status, response_headers, data = http_post(MUSIC_URL, headers, body, timeout=600.0)
         if (status == 429 or status >= 500) and attempt < RETRIES:
             pause(2.0 ** attempt)
             continue
@@ -415,6 +416,8 @@ def _elevenlabs_music(prompt: str, seconds: float, target: Path) -> None:
         _run_ffmpeg(["-i", str(source), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", "-f", "wav", str(target)])
     finally:
         source.unlink()
+    cost = next((value for name, value in (response_headers or {}).items() if name.lower() == "character-cost"), None)
+    return None if cost is None else str(cost)
 
 
 def obtain_music(job: Path, plan: Plan, provider: str, refresh: Sequence[str]) -> Tuple[List[float], Dict[str, Any]]:
@@ -433,10 +436,12 @@ def obtain_music(job: Path, plan: Plan, provider: str, refresh: Sequence[str]) -
         try:
             wav.parent.mkdir(parents=True, exist_ok=True)
             part = wav.with_name(wav.name + ".part")
-            _elevenlabs_music(music["prompt"], plan.total, part)
+            entry["cost"] = _elevenlabs_music(music["prompt"], plan.total, part)
+            entry["billed_seconds"] = round(max(MUSIC_MIN_SECONDS, plan.total), 3)
             os.replace(str(part), str(wav))
             with open(sidecar, "w", encoding="utf-8") as handle:
-                json.dump({"prompt": music["prompt"], "provider": "elevenlabs music", "seconds": round(plan.total, 3)}, handle, indent=1)
+                json.dump({"prompt": music["prompt"], "provider": "elevenlabs music", "seconds": round(plan.total, 3), "cost": entry["cost"],
+                           "billed_seconds": entry["billed_seconds"]}, handle, indent=1)
             return read_wav(wav), entry
         except SoundError as exc:
             entry["fallback_reason"] = str(exc)

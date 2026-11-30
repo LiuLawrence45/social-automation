@@ -82,3 +82,20 @@ def test_bundle_compiles(tmp_path):
     target.write_text(studio.install_chunk(), encoding="utf-8")
     proc = subprocess.run(["luau-compile", "--null", str(target)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     assert proc.returncode == 0, proc.stdout
+
+
+@pytest.mark.skipif(not shutil.which("luau"), reason="the luau interpreter is not installed")
+def test_fast_swings_get_more_pose_keys_than_fourteen_a_second(tmp_path):
+    script = tmp_path / "rate.luau"
+    shutil.copyfile(str(REPO / "studio" / "director" / "util.luau"), str(tmp_path / "util.luau"))
+    script.write_text("\n".join([
+        'local Util = require("./util")',
+        'local run = { { "LeftUpperLeg", 1, 42, 2.6, 0 }, { "UpperTorso", 2, 6, 2.6, 0 } }',
+        'print(Util.keyRate({}), Util.keyRate({ { "Head", 2, 8, 0.5, 0 } }), Util.keyRate(run), Util.keyRate({ { "LeftHand", 1, -30, 9, 0 } }))']), encoding="utf-8")
+    printed = subprocess.run([shutil.which("luau"), str(script)], stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout
+    still, slow, running, capped = [float(value) for value in printed.split()]
+    assert still == 14 and slow == 14 and capped == 60
+    # A leg swinging 42 degrees at 2.6 strides a second moves 686 degrees a second at its fastest: a key every 12 degrees.
+    assert 57 < running < 58
+    assert "entry.duration * info.rate" in (REPO / "studio" / "director" / "stage.luau").read_text(encoding="utf-8")
+    assert "rate = Util.keyRate(wobbles)" in (REPO / "studio" / "director" / "pose.luau").read_text(encoding="utf-8")

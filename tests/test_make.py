@@ -453,6 +453,31 @@ def test_quality_asks_a_second_opinion_by_default(tmp_path, monkeypatch):
         assert (said in note) if said else ("second opinion" not in note)
 
 
+def test_a_generated_score_is_priced_by_its_length_once(tmp_path):
+    job = tmp_path / "job"
+
+    class Scored(Fake):
+        music = {"cached": False, "source": "ElevenLabs music generation", "cost": None, "billed_seconds": 60.0, "start": 0.0, "end": 60.0}
+
+        def __call__(self, command, cwd, env, log):
+            code = Fake.__call__(self, command, cwd, env, log)
+            if command[2] == "pipeline.sound":
+                report = json.loads((job / "sound_report.json").read_text(encoding="utf-8"))
+                (job / "sound_report.json").write_text(json.dumps(dict(report, items=[], music=self.music)), encoding="utf-8")
+            return code
+
+    fake = Scored(job)
+    assert run(job, fake, "--story", str(good_sample(tmp_path) / "story.json"), "--to", "sound") == 0
+    sound_runs = lambda: [entry for entry in json.loads((job / "quality" / "ledger.json").read_text(encoding="utf-8"))["runs"] if "score_usd" in json.dumps(entry)]
+    assert len(sound_runs()) == 1 and abs(sound_runs()[0]["cost_usd"] - 0.15) < 1e-9
+    assert "score $0.1500 by its length" in state_of(job)["stages"]["sound"]["note"]
+    for music, total in ((dict(Scored.music, cached=True), 0.15), (dict(Scored.music, cost="1000"), 0.45),
+                         ({"cached": False, "source": "synthetic pad from pipeline.bed (sad)", "file": None}, 0.45)):
+        fake.music = music
+        assert run(job, fake, "--from", "sound", "--to", "sound") == 0
+        assert abs(sum(entry["cost_usd"] for entry in sound_runs()) - total) < 1e-9, music
+
+
 def test_missing_key_is_named_and_offline_needs_none(tmp_path, monkeypatch):
     job = tmp_path / "job"
     fake = Fake(job)

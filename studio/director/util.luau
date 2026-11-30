@@ -24,6 +24,19 @@ function M.ease(kind, u)
 	return u
 end
 
+-- Keys a second for the pose layer. Between two keys the animation moves every joint angle and the hip height in
+-- straight lines, so a limb that swings fast cuts the corner: a running leg passes through vertical between two
+-- keys while the hips are still at the height the bent legs of those keys asked for, and the feet sink into the
+-- floor. A wobble ({ joint, axis, degrees, hz, phase }) therefore gets a key at least every 12 degrees of its
+-- fastest travel, up to two keys a rendered frame; anything slower keeps 14 a second.
+function M.keyRate(wobbles)
+	local rate = 14
+	for _, wobble in ipairs(wobbles) do
+		rate = math.max(rate, math.abs(wobble[3]) * 2 * math.pi * wobble[4] / 12)
+	end
+	return math.min(rate, 60)
+end
+
 function M.hash(text)
 	local h = 2166136261
 	for index = 1, #text do

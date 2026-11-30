@@ -217,7 +217,7 @@ function M:overlayAvatar(entry, state)
 		table.insert(times, key.t)
 	end
 	if info.dense then
-		local steps = math.clamp(math.ceil(entry.duration * 14), 4, 48)
+		local steps = math.clamp(math.ceil(entry.duration * info.rate), 4, info.rate > 14 and 1200 or 48)
 		for step = 1, steps - 1 do
 			table.insert(times, step / steps)
 		end

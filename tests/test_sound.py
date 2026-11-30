@@ -450,6 +450,20 @@ def test_cost_header_is_found_case_insensitively_and_absent_is_null(tmp_path, mo
 
 
 @needs_ffmpeg
+def test_a_generated_score_says_what_it_cost_or_how_long_was_billed(tmp_path, monkeypatch):
+    monkeypatch.setenv(sound.KEY_VAR, SECRET)
+    monkeypatch.setattr(sound, "http_post", lambda url, headers, body, timeout=0: (200, {"song-id": "abc"}, wav_bytes()))
+    job = make_job(tmp_path, {"music": {"prompt": "slow uneasy drone"}, "ambience": [], "cues": []})
+    music = sound.make_bed(job, "elevenlabs")["music"]
+    assert music["source"] == "ElevenLabs music generation" and music["cost"] is None and music["cached"] is False
+    assert music["billed_seconds"] == max(sound.MUSIC_MIN_SECONDS, music["end"])
+    again = sound.make_bed(job, "elevenlabs")["music"]
+    assert again["cached"] is True and "billed_seconds" not in again and not again.get("cost")
+    monkeypatch.setattr(sound, "http_post", lambda url, headers, body, timeout=0: (200, {"Character-Cost": "900"}, wav_bytes()))
+    assert sound.make_bed(job, "elevenlabs", refresh=["music"])["music"]["cost"] == "900"
+
+
+@needs_ffmpeg
 def test_cached_sounds_are_not_billed_again(tmp_path, api):
     job = make_job(tmp_path)
     sound.make_bed(job, "elevenlabs")

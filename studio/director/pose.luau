@@ -210,8 +210,11 @@ end
 -- What the shot list asks of one avatar: the keyed poses, what it is doing, and what each hand reaches for.
 function M.describe(lib, spec, moving)
 	local keys = poseKeys(lib, spec, moving)
-	local actions, rest, upper, dense, holds = {}, true, true, moving, {}
+	local actions, rest, upper, dense, holds, wobbles = {}, true, true, moving, {}, {}
 	for _, key in ipairs(keys) do
+		for _, wobble in ipairs(key.def.wobble) do
+			table.insert(wobbles, wobble)
+		end
 		if key.def.action and not table.find(actions, key.def.action) then
 			table.insert(actions, key.def.action)
 		end
@@ -236,7 +239,7 @@ function M.describe(lib, spec, moving)
 	if moving and not action then
 		action = "walking"
 	end
-	return { keys = keys, action = action, rest = rest and not moving, upper = upper, dense = dense, reach = reach, holds = holds, life = life }
+	return { keys = keys, action = action, rest = rest and not moving, upper = upper, dense = dense, rate = Util.keyRate(wobbles), reach = reach, holds = holds, life = life }
 end
 
 -- An elbow is a hinge: a forearm blended between two poses keeps its bend and its turn about its own length and
