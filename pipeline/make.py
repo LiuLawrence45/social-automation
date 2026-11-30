@@ -533,13 +533,16 @@ class Make:
         story = self.story()
         words = story_mod.load_json(self.job / "words.json")
         if not (self.job / "shotlist.json").is_file():
-            write_json(self.job / "shotlist.draft.json", draft_shots(story, words))
+            draft = draft_shots(story, words)
+            draft["cast"] = copy.deepcopy((read_json(self.job / "cast.json", {}) or {}).get("avatars") or {})
+            write_json(self.job / "shotlist.draft.json", draft)
             raise Stop(self.request(
                 "REQUEST-shots.md", "Author the sets and the shot list",
                 "shotlist.json for this story: for every stretch of words a set, the cast present with an action and a face, and a camera. "
                 "shotlist.draft.json already cuts the script into shots whose text matches the words; give each a set, cast and camera, "
                 "merge or split shots as the story needs, and save it as shotlist.json. Use the cast ids in cast.json (avatars); leave the top-level "
-                "cast object to this program, except for extras with a body, which you add there. If the story needs a place no existing set gives, "
+                "cast object to this program (the draft already carries it, and a shot list saved without one gets it from cast.json when this program "
+                "runs), except for extras with a body, which you add there. If the story needs a place no existing set gives, "
                 "write it as sets/<name>.luau in this folder (RUNBOOK.md, 'Design a set').",
                 ["story.json (lines, speakers), cast.json (who plays whom, actor ids), words.json (timings), shotlist.draft.json",
                  "the sets, anchors, poses, faces, props and moods you can name: {run} pipeline.catalog --job {job}",
@@ -548,6 +551,15 @@ class Make:
                  "{run} pipeline.preview --job {job} --shots s01,s02 --check --holder make:%s    # optional look, needs Studio; after a first run of this program built timeline.json" % self.job.name],
                 "pipeline.story check prints ok and pipeline.checks reports no failing rule. This program then builds the timeline and goes on to the camera judge."),
                 "shotlist.json is not written yet")
+        # The members' avatars go into the shot list's cast before it is validated: the request tells the agent to leave
+        # that object to this program, so a shot list with no cast, or with a member missing, is not the agent's error.
+        record = read_json(self.job / "cast.json", None)
+        changed = []  # type: List[str]
+        shotlist = read_json(self.job / "shotlist.json", None)
+        if record and isinstance(shotlist, dict) and isinstance(shotlist.get("cast", {}), dict):
+            changed = cast_mod.apply_shotlist(shotlist, record)
+            if changed:
+                write_json(self.job / "shotlist.json", shotlist)
         try:
             loaded = story_mod.load_story(self.job)
         except story_mod.StoryError as exc:
@@ -570,13 +582,6 @@ class Make:
                  "{run} pipeline.preview --job {job} --shots <one shot per camera of the set> --check --holder make:%s    # needs Studio" % self.job.name],
                 "pipeline.catalog --job lists the set with the anchors and cameras the shots name, and a preview of one shot per set camera shows the room with nothing floating."),
                 "set %s does not exist" % name)
-        record = read_json(self.job / "cast.json", None)
-        changed = []  # type: List[str]
-        if record:
-            shotlist = story_mod.load_json(self.job / "shotlist.json")
-            changed = cast_mod.apply_shotlist(shotlist, record)
-            if changed:
-                write_json(self.job / "shotlist.json", shotlist)
         self.command("shots", "pipeline.story", "timeline", "--job", str(self.job))
         self.clear_requests("REQUEST-shots")
         self.clear_requests("REQUEST-set-")

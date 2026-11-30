@@ -225,6 +225,31 @@ def test_story_without_a_shot_list_stops_for_an_agent(tmp_path):
     assert not (job / "REQUEST-set-moon_base.md").exists() and (job / "timeline.json").is_file()
 
 
+def test_a_shot_list_without_a_cast_gets_it_from_the_cast_record(tmp_path):
+    job = tmp_path / "job"
+    source = tmp_path / "story.json"
+    shutil.copyfile(str(SAMPLE / "story.json"), str(source))
+    fake = Fake(job)
+    assert run(job, fake, "--story", str(source), "--narrator", "allan") == 3
+    avatars = json.loads((job / "cast.json").read_text(encoding="utf-8"))["avatars"]
+    assert list(avatars) == ["allan"] and json.loads((job / "shotlist.draft.json").read_text(encoding="utf-8"))["cast"] == avatars
+    assert "gets it from cast.json" in (job / "REQUEST-shots.md").read_text(encoding="utf-8")
+    written = json.loads((good_sample(tmp_path) / "shotlist.json").read_text(encoding="utf-8"))
+    for shot in written["shots"]:
+        for actor in shot.get("cast", []):
+            actor["who"] = "allan" if actor["who"] == "me" else actor["who"]
+    alone = [dict(shot, cast=[actor for actor in shot.get("cast", []) if actor["who"] == "allan"]) for shot in written["shots"]]
+    for shotlist in ({"version": 1, "cast": {}, "shots": alone}, {"version": 1, "shots": alone}, dict(written, cast={"manager": "manager"})):
+        (job / "shotlist.json").write_text(json.dumps(shotlist), encoding="utf-8")
+        assert run(job, fake, "--from", "shots", "--to", "shots") == 0, shotlist.get("cast")
+        filled = json.loads((job / "shotlist.json").read_text(encoding="utf-8"))["cast"]
+        assert filled == dict(shotlist.get("cast") or {}, **avatars)
+        assert story_mod.main(["check", "--job", str(job)]) == 0 and (job / "timeline.json").is_file()
+    (job / "shotlist.json").write_text(json.dumps(dict(written, cast=["allan"])), encoding="utf-8")
+    assert run(job, fake, "--from", "shots", "--to", "shots") == 3
+    assert "cast must be a non-empty object" in (job / "REQUEST-shots.md").read_text(encoding="utf-8")
+
+
 def test_fix_loop_rejudges_only_the_changed_shot(tmp_path):
     job = tmp_path / "job"
     fake = Fake(job, failing={"s05": ["posture"]})

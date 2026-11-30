@@ -120,7 +120,8 @@ make story edits in the source file or avoid --from script. Spend already made i
    movement where the line has action (to, a pose list, a face list, a reach); props; the light (time) when the
    story says what time it is; a camera with its "type" written out (an untagged camera lets the judge change the
    kind of shot and break the variety rule after it has been paid for). Leave the top-level cast object to the program, except for
-   extras with a body.
+   extras with a body: the draft carries the members' avatars, and a shot list saved without them gets them from
+   cast.json when the program runs, before the shot list is checked.
    What the first videos learned the slow way:
    - A face name must be one the catalog lists for avatars. An unknown name (calm, happy) stops Studio in the
      middle of a preview; pipeline.checks refuses it first.
